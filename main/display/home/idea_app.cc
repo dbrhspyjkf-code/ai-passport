@@ -317,6 +317,7 @@ static void IdeaPlayTask(void* arg) {
     }
     ApplyAuth(client);
     esp_err_t oerr = esp_http_client_open(client, 0);
+    esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
     if (oerr != ESP_OK || status != 200) {
         ESP_LOGE(TAG, "play open failed: %s status=%d", esp_err_to_name(oerr), status);
@@ -328,7 +329,6 @@ static void IdeaPlayTask(void* arg) {
         vTaskDelete(nullptr);
         return;
     }
-    esp_http_client_fetch_headers(client);
 
     AudioCodec* codec = Board::GetInstance().GetAudioCodec();
     codec->EnableOutput(true);
