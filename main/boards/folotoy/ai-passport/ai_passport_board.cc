@@ -142,7 +142,7 @@ private:
         ok->OnPressDown([wake]() { wake(2); });
 
         // ── 路由(Hermes 专用固件):APP 内给 Hermes,主页给启动器 ──
-        // UP 短按: Hermes=音量+;主页=音量+(单格启动器无上下)
+        // UP 短按: Hermes=音量+;小智对话中=音量+;主页=菜单上一项
         up->OnClick([this]() {
             Application::GetInstance().Schedule([this]() {
                 auto& hermes = HermesApp::Get();
@@ -153,7 +153,14 @@ private:
                     }
                     return;
                 }
-                ChangeVolume(10);
+                if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                    ChangeVolume(10);   // 小智对话中
+                    return;
+                }
+                if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                    HomeScreen::Get().HandleLauncherKey(0);
+                    lvgl_port_unlock();
+                }
             });
         });
         // UP 长按: APP=退出;主页=切主题
@@ -170,7 +177,7 @@ private:
             });
         });
 
-        // DOWN 短按: Hermes=音量-;主页=音量-
+        // DOWN 短按: Hermes=音量-;小智对话中=音量-;主页=菜单下一项
         down->OnClick([this]() {
             Application::GetInstance().Schedule([this]() {
                 auto& hermes = HermesApp::Get();
@@ -181,7 +188,14 @@ private:
                     }
                     return;
                 }
-                ChangeVolume(-10);
+                if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                    ChangeVolume(-10);   // 小智对话中
+                    return;
+                }
+                if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                    HomeScreen::Get().HandleLauncherKey(1);
+                    lvgl_port_unlock();
+                }
             });
         });
         // DOWN 长按: Hermes=取消当前对话;主页=静音
@@ -217,13 +231,17 @@ private:
                     }
                     return;
                 }
+                if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                    ToggleChat();   // 小智对话中:开始/停止
+                    return;
+                }
                 if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                    HomeScreen::Get().HandleLauncherKey(2);   // 打开 Hermes
+                    HomeScreen::Get().HandleLauncherKey(2);   // 进入选中模式
                     lvgl_port_unlock();
                 }
             });
         });
-        // 长按 OK: APP=退出即销毁;主页=打开 Hermes
+        // 长按 OK: APP=退出即销毁;主页=进选中模式
         ok->OnLongPress([this]() {
             ESP_LOGI(TAG, "[key] OK long @%lld", (long long)esp_timer_get_time());
             Application::GetInstance().Schedule([this]() {

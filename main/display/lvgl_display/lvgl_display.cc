@@ -234,16 +234,22 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         {
             DisplayLockGuard lock(this);
             if (home_screen_ == nullptr) {
+                // 开机内存低谷(MQTT/TLS 握手 ~47K+音频+主页同抢)里建主页
+                // 会撞 LVGL 样式分配失败→断言;free<20K 或 largest<6K 时推后
+                // 一个 tick(1s),最多等 30s(9f22d6b 时代验证过的门槛)
+                static int s_home_defer = 0;
+                uint32_t free_now = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+                uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
+                if ((free_now < 20480 || largest < 6144) && s_home_defer < 30) {
+                    s_home_defer++;
+                    ESP_LOGW(TAG, "defer home screen (%d): free=%u largest=%u",
+                             s_home_defer, (unsigned)free_now, (unsigned)largest);
+                    return;
+                }
                 home_screen_ = &HomeScreen::Get();
                 home_screen_->Create(lv_screen_active(),
                                      static_cast<LvglTheme*>(current_theme_)->text_font()->font());
                 home_screen_->Show();
-                // 开机自动进入 Hermes(仅一次;退出后停在主页,OK 再进)
-                static bool s_auto_opened = false;
-                if (!s_auto_opened) {
-                    s_auto_opened = true;
-                    HomeScreen::Get().SwitchApp(15);
-                }
             } else {
                 home_screen_->Show();
                 home_screen_->RefreshClock();

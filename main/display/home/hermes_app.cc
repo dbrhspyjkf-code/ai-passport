@@ -1006,9 +1006,11 @@ void HermesApp::StartSession() {
     s_spk_exited.store(false);
     s_state.store(H_OFF);
 
-    // Hermes 专用固件:无 poller/小智协议,无需单住户拆除——
-    // 直接释放字形缓存即可(全功能版的 ResetProtocol 组合见 9f22d6b)
+    // 分时共存:小智协议(MQTT/TLS 15-25K)与小机会话互斥——
+    // 进会话先拆协议(异步 Schedule,net 任务起播前 600ms 错峰),
+    // 顺手释放懒建解码器;退出路径在 restore 定时器里重建(9f22d6b 组合)
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
+    Application::GetInstance().ResetProtocol();
     Application::GetInstance().GetAudioService().ReleaseRadioMemory();
     AudioService::SetInputTap(&HermesMicTap);
 
@@ -1045,16 +1047,18 @@ void HermesApp::StopSession() {
     s_spk_active.store(false);
     s_state.store(H_OFF);
 
-    // 退出收尾:等任务退净(环释放后堆才干净)即完成——专用固件无
-    // 协议/poller 需要恢复。Destroy 不等待(LVGL 锁内等待会饿死
-    // taskLVGL),用定时器轮询。
+    // 退出收尾:等任务退净(环释放后堆才干净)→ 预热解码器 + 重建小智
+    // 协议(趁堆干净,MQTT/TLS 抢占前;radio 时代验证过的顺序)。
+    // Destroy 不等待(LVGL 锁内等待会饿死 taskLVGL),用定时器轮询。
     if (restore_timer_ != nullptr) return;
     restore_timer_ = lv_timer_create([](lv_timer_t* t) {
         HermesApp& app = HermesApp::Get();
         if (s_running.load()) return;   // 任务收尾中(net 任务最多 Connect 超时 10s)
         lv_timer_delete(t);
         app.restore_timer_ = nullptr;
-        ESP_LOGI(TAG, "session restored (no protocol/poller in hermes-only build)");
+        Application::GetInstance().GetAudioService().PrecreateDecoder();
+        Application::GetInstance().ReinitProtocolForRadio();
+        ESP_LOGI(TAG, "protocol restored for xiaozhi");
     }, 800, nullptr);
 }
 
