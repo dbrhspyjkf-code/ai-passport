@@ -577,7 +577,7 @@ void IdeaApp::fail() {
 
 void IdeaApp::RefreshUi() {
     if (root_ == nullptr || status_label_ == nullptr) return;
-    static char s_last_status[96] = {0};
+    static char s_last_status[128] = {0};
     static char s_last_rows[kMaxRows][96];
     static int s_last_sel = -1;
     static bool s_inited = false;
@@ -587,8 +587,8 @@ void IdeaApp::RefreshUi() {
         s_inited = true;
     }
 
-    char status[112];
-    char extra[80];
+    char status[128];
+    char extra[96];
     int cnt;
     int st = s_state.load();
     {
