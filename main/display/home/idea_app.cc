@@ -1,17 +1,18 @@
 // idea_app.cc —— 想法(ECS noteserver;列表选择/流式播放/录音上传/删除)。
 //
 // C3 资源纪律:
-//   - 录音: mic tap → 8KB 环 → 8KB staging 攒满整段 TLS 写(≥MSS 绕开
-//     Nagle 小包停滞——1KB 小包每写卡 ~250ms=环容量→周期性丢段咔嗒);
-//     chunked 边录边传,时长可选最长 300s,WAV 头按计划时长预写,
-//     提前停补静音;头部 500ms 静音占位(麦克风冷启动 DC 冲击+握手积压)
-//   - 播放: GET /v1/voice/<id> 流式下载 → codec->OutputData(I2S 阻塞
-//     节流,radio 模式),仅 audio/wav 可播
-//   - 删除: DELETE /v1/notes/<id>
+//   - 录音: mic tap → 8KB 环 → 8KB staging 攒满整段写(≥MSS 序列绕开
+//     Nagle 小包停滞);Content-Length 定长 POST 到 Pi 上传中转(明文 LAN),
+//     Pi 收完包 WAV 头转投 noteserver;body=500ms 静音占位(丢麦克风冷启动
+//     DC 冲击)+ 音频,提前停补静音;时长长按 UP 轮换(10/30/60/120s,
+//     中转 4MB 限制)
+//   - 播放: Pi 回放中转 GET → codec->OutputData(I2S 阻塞节流),仅
+//     audio/wav 可播
+//   - 删除: DELETE /v1/notes/<id>(设备直连 ECS)
 //   - 会话期 ResetProtocol 拆小智协议;退出 restore 定时器重建
 //
-// 按键: UP/DOWN 选行;OK=行0 开始/停止录音、语音行 播放/停止;
-//       DOWN 长按=行0 轮换时长、条目行 删除;长按 OK=退出(全局惯例)
+// 按键: UP/DOWN 选行;OK=语音行 播放/停止;双击 OK=录音开始/停止;
+//       长按 UP=轮换录音时长、长按 DOWN=删除选中;长按 OK=退出(全局惯例)
 
 #include "idea_app.h"
 #include "idea_ca.h"
@@ -92,6 +93,13 @@ static char s_status[96];        // 任务侧状态文本(删除/格式提示等
 static int s_count = -1;
 static float s_saved_in_gain = 30.0f;
 
+// RefreshUi 的"上次已显示"缓存:Create 重建对象后必须清零,否则新标签
+// 遇到与缓存相同的文本不会重发
+static char s_last_status[128];
+static char s_last_hint[64];
+static char s_last_rows[IdeaApp::kMaxRows][96];
+static int s_last_sel = -1;
+
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
 
 static bool TokenReady() { return IDEA_TOKEN[0] != '\0'; }
@@ -145,14 +153,15 @@ static void RingClear() {
     s_head = s_tail = 0;
 }
 
-// ── 录音+上传任务(chunked 边录边传;8KB staging 绕 Nagle) ──
+// ── 录音+上传任务(Content-Length 定长流式上传;8KB staging 绕 Nagle) ──
 static void IdeaRecTask(void* arg) {
     int plan = s_rec_plan.load();
     char url[160];
     unsigned char rid[6];
     esp_fill_random(rid, sizeof(rid));   // id 须匹配服务端 ^[0-9a-f]{6,32}$
-    // 走 Pi 上传中转(aiohttp 解码 chunked;ECS noteserver 不收 chunked,
-    // 400 not audio 实锤),Pi 收完包 WAV 头转投 noteserver
+    // 走 Pi 上传中转(明文 LAN):设备直连 ECS 两条路都坑——chunked 被
+    // noteserver 拒(400 not audio),TLS 8K 缓冲收不了大包;Pi 收完包
+    // WAV 头以 Content-Length 转投
     snprintf(url, sizeof(url),
              "http://192.168.1.200:8766/api/idea/voice-relay-upload"
              "?id=%02x%02x%02x%02x%02x%02x&cat=idea",
@@ -177,7 +186,8 @@ static void IdeaRecTask(void* arg) {
     }
     esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
     // Content-Length 定长模式(计划字节已知;提前停补静音凑满)。
-    // chunked 实测: esp_http_client 分帧与 Pi aiohttp 对接返回 400。
+    // body 字节数必须与承诺严格一致,否则 Pi aiohttp 把多出的尾巴当
+    // "下一请求"→ 400+复位
     if (esp_http_client_open(client, (int)((size_t)kSampleRate * plan * 2)) != ESP_OK) {
         ESP_LOGE(TAG, "open failed");
         esp_http_client_cleanup(client);
@@ -189,31 +199,36 @@ static void IdeaRecTask(void* arg) {
         return;
     }
 
-    // raw PCM 流(无头;Pi 端打包 WAV);头部 500ms 静音占位(麦克风
-    // 冷启动 DC 冲击 + TLS 握手积压丢弃)
+    // raw PCM 流(无头;Pi 端打包 WAV)。body 总长=Content-Length 已承诺:
+    // 500ms 静音占位(丢麦克风冷启动 DC 冲击)+ 音频 + 提前停补静音。
+    // ⚠ 静音必须计入 body:多送的尾巴会被 Pi aiohttp 当"下一请求"解析,
+    // 400+复位——实测记录已入库,设备却报失败(2026-12-05)
     static uint8_t zero[512] = {};
+    const size_t kTotalBytes = (size_t)kSampleRate * plan * 2;
+    const size_t sil_total = kSampleRate / 2 * 2;
+    const uint32_t rec_ms = (uint32_t)plan * 1000 - 500;   // 静音占掉 500ms
     size_t sent = 0;
-    size_t sent_sil = 0;
-    const size_t sil_total = (size_t)kSampleRate / 2 * 2;
-    while (sent_sil < sil_total) {
+    while (sent < sil_total) {
         size_t n = sizeof(zero);
-        if (n > sil_total - sent_sil) n = sil_total - sent_sil;
-        esp_http_client_write(client, (const char*)zero, n);
-        sent_sil += n;
+        if (n > sil_total - sent) n = sil_total - sent;
+        if (esp_http_client_write(client, (const char*)zero, n) < 0) {
+            ESP_LOGE(TAG, "silence write failed");
+            break;
+        }
+        sent += n;
         RingClear();
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    // 主循环:边录边攒 8KB staging 整段写(≥MSS 序列绕开 Nagle)
+    // 主循环:边录边攒 8KB staging 整段写(≥MSS 序列绕开 Nagle);
+    // 录满计划时长或提前停=补静音凑满(Content-Length 已承诺)
     static uint8_t stage[8000];
     size_t slen = 0;
     uint32_t rec_start = now_ms();
     int last_sec = 0;
     bool early = false;
-    // 主循环:边录边传至计划时长;提前停=补静音凑满(Content-Length 已承诺)
-    const size_t kTotalBytes = (size_t)kSampleRate * plan * 2;
     while (sent < kTotalBytes && !s_stop.load()) {
-        if (!early && (s_rec_stop.load() || now_ms() - rec_start >= plan * 1000)) {
+        if (!early && (s_rec_stop.load() || now_ms() - rec_start >= rec_ms)) {
             early = true;
             g_idea_recording.store(false);
             Application::GetInstance().GetAudioService().ForceInputActive(false);
@@ -225,7 +240,7 @@ static void IdeaRecTask(void* arg) {
         if (slen < sizeof(stage)) {
             if (!early) {
                 if (got == 0) vTaskDelay(pdMS_TO_TICKS(10));
-                int sec = (int)((now_ms() - rec_start) / 1000);
+                int sec = (int)((now_ms() - rec_start + 500) / 1000);
                 if (sec != last_sec) {
                     last_sec = sec;
                     s_rec_sec.store(sec + 1);
@@ -267,6 +282,8 @@ static void IdeaRecTask(void* arg) {
     vTaskDelete(nullptr);
 }
 
+static void PlayFinish(esp_http_client_handle_t client, char* id, bool failed);
+
 // ── 播放任务(流式下载 → codec 直写,radio 模式) ──
 // 走 Pi 中转(明文 LAN):设备 TLS 缓冲 8K 收不了 ECS 16K TLS 记录,
 // 大文件下载中途断——Pi 全速拉 ECS 后转喂(部署见 Pi main.py voice-relay)
@@ -283,10 +300,8 @@ static void IdeaPlayTask(void* arg) {
     cfg.timeout_ms = 4000;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
-        free(id);
-        s_playing.store(false);
-        s_state.store(0);
-        vTaskDelete(nullptr);
+        ESP_LOGE(TAG, "play init failed");
+        PlayFinish(client, id, true);
         return;
     }
     esp_err_t oerr = esp_http_client_open(client, 0);
@@ -294,12 +309,7 @@ static void IdeaPlayTask(void* arg) {
     int status = esp_http_client_get_status_code(client);
     if (oerr != ESP_OK || status != 200) {
         ESP_LOGE(TAG, "play open failed: %s status=%d", esp_err_to_name(oerr), status);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        free(id);
-        s_playing.store(false);
-        s_state.store(0);
-        vTaskDelete(nullptr);
+        PlayFinish(client, id, true);
         return;
     }
 
@@ -307,9 +317,13 @@ static void IdeaPlayTask(void* arg) {
     codec->EnableOutput(true);
     static uint8_t buf[2048];
     size_t skipped = 0;      // 跳过 WAV 头
-    bool failed = true;
+    bool failed = true;      // 只有干净收尾/用户停止才清
     int eagain_streak = 0;
-    while (!s_play_stop.load() && !s_stop.load()) {
+    while (true) {
+        if (s_play_stop.load() || s_stop.load()) {
+            failed = false;   // 用户主动停止=正常
+            break;
+        }
         int n = esp_http_client_read(client, (char*)buf, sizeof(buf));
         if (n < 0) {
             // IDF6: 读超时=-ESP_ERR_HTTP_EAGAIN(节流间隙,重试);分块/关闭
@@ -321,12 +335,12 @@ static void IdeaPlayTask(void* arg) {
             int code = -1, flags = 0;
             esp_http_client_get_and_clear_last_tls_error(client, &code, &flags);
             if (n == -ESP_ERR_HTTP_EAGAIN && eagain_streak++ < 50) {
-                if (s_play_stop.load() || s_stop.load()) break;   // 停止优先于重试
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
             ESP_LOGE(TAG, "play read failed at %uB n=%d code=0x%x flags=0x%x",
                      (unsigned)skipped, n, code, flags);
+            failed = true;
             break;
         }
         eagain_streak = 0;
@@ -349,15 +363,23 @@ static void IdeaPlayTask(void* arg) {
             p += take;
             samples -= take;
         }
-        failed = false;
     }
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
+    PlayFinish(client, id, failed);
+}
+
+// 播放收尾(所有出口共用):回收连接+按结果清/置失败标志+放行下一次播放。
+// s_play_alive 必须清零——不清则第二条永远点不响、退出后协议也永不重建
+static void PlayFinish(esp_http_client_handle_t client, char* id, bool failed) {
+    if (client != nullptr) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+    }
     free(id);
     ESP_LOGI(TAG, "play end: failed=%d", (int)failed);
-    if (failed) s_failed.store(true);
+    s_failed.store(failed);
     s_playing.store(false);
     s_state.store(0);
+    s_play_alive.store(false);
     vTaskDelete(nullptr);
 }
 
@@ -550,6 +572,12 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_label_set_text(hint_label_, "双击OK 录 · OK 播 · 长按下 删");
     lv_obj_align(hint_label_, LV_ALIGN_BOTTOM_MID, 0, -6);
 
+    // 对象重建:显示缓存清零,首个 RefreshUi 重发全部文本
+    s_last_status[0] = '\0';
+    s_last_hint[0] = '\0';
+    memset(s_last_rows, 0, sizeof(s_last_rows));
+    s_last_sel = -1;
+
     ui_timer_ = lv_timer_create([](lv_timer_t*) { IdeaApp::Get().RefreshUi(); }, 300, nullptr);
     lv_timer_pause(ui_timer_);
 
@@ -570,15 +598,6 @@ void IdeaApp::fail() {
 
 void IdeaApp::RefreshUi() {
     if (root_ == nullptr || status_label_ == nullptr) return;
-    static char s_last_status[128] = {0};
-    static char s_last_rows[kMaxRows][96];
-    static int s_last_sel = -1;
-    static bool s_inited = false;
-    if (!s_inited) {
-        memset(s_last_rows, 0, sizeof(s_last_rows));
-        s_last_sel = -1;
-        s_inited = true;
-    }
 
     char status[128];
     char extra[96];
@@ -602,7 +621,7 @@ void IdeaApp::RefreshUi() {
     } else if (cnt < 0) {
         snprintf(status, sizeof(status), "想法 · 拉取中");
     } else {
-        snprintf(status, sizeof(status), "想法 %d 条", cnt);
+        snprintf(status, sizeof(status), "想法 %d 条 · 录%dS", cnt, s_rec_plan.load());
     }
     if (s_need_fetch.exchange(false)) {
         if (!s_fetching.load() && st != 1 && st != 2 && st != 3) {
@@ -619,6 +638,25 @@ void IdeaApp::RefreshUi() {
     if (strcmp(status, s_last_status) != 0) {
         lv_label_set_text(status_label_, status);
         snprintf(s_last_status, sizeof(s_last_status), "%s", status);
+    }
+
+    // 底部提示随状态变:录音/播放中说明该做什么
+    // (宽度吃紧:空闲态提示保持 ~190px,时长档放顶部状态行)
+    if (hint_label_ != nullptr) {
+        char hint[64];
+        if (st == 1) {
+            snprintf(hint, sizeof(hint), "再双击OK 结束上传");
+        } else if (st == 2) {
+            snprintf(hint, sizeof(hint), "上传中…");
+        } else if (st == 3) {
+            snprintf(hint, sizeof(hint), "OK 停止播放");
+        } else {
+            snprintf(hint, sizeof(hint), "双击OK 录 · OK 播 · 长按下 删");
+        }
+        if (strcmp(hint, s_last_hint) != 0) {
+            lv_label_set_text(hint_label_, hint);
+            snprintf(s_last_hint, sizeof(s_last_hint), "%s", hint);
+        }
     }
 
     // 行渲染:条目(拷贝自 ui_mu)

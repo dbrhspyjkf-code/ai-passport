@@ -120,7 +120,8 @@ private:
         adc_cfg.button_index = kAdcButtonOk;
         adc_cfg.min = BSP_ADC_BUTTON_OK_MIN;
         adc_cfg.max = BSP_ADC_BUTTON_OK_MAX;
-        adc_button_[kAdcButtonOk] = new AdcButton(adc_cfg);
+        // OK:双击窗口 300ms(想法录音靠双击;默认 180ms 偏紧,慢一点的双击会被整组吞掉)
+        adc_button_[kAdcButtonOk] = new AdcButton(adc_cfg, 300);
 
         auto up = adc_button_[kAdcButtonUp];
         auto down = adc_button_[kAdcButtonDown];

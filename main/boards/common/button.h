@@ -36,7 +36,10 @@ protected:
 #if CONFIG_SOC_ADC_SUPPORTED
 class AdcButton : public Button {
 public:
-    AdcButton(const button_adc_config_t& adc_config);
+    // short_press_time=0 用 sdkconfig 默认(180ms);同时是 iot_button 的双击
+    // 窗口:第二击须在首击松开后该时间内按下、且按住不足该时间,否则整组
+    // 被吞掉(不发 click 也不发 double click)。OK 键传 300 放宽给人手。
+    AdcButton(const button_adc_config_t& adc_config, uint16_t short_press_time = 0);
 };
 #endif
 
