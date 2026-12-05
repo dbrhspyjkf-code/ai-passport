@@ -1,4 +1,4 @@
-// tools_app.cc —— 工具文件夹选择屏实现(OrangePi/健康/双色球/Hermes)。
+// tools_app.cc —— 工具文件夹选择屏实现(OrangePi/健康/双色球)。
 #include "theme.h"
 #include "tools_app.h"
 
@@ -41,8 +41,8 @@ void ToolsApp::Create(lv_obj_t* parent) {
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
 
     // 条目行(图标左,名称+说明右)
-    static const char* kNames[kToolCount] = {"ORANGEPI", "健康", "双色球", "Hermes", "想法"};
-    static const char* kSubs[kToolCount] = {"系统状态监控", "iPhone 健康数据", "近 16 期开奖", "局域网语音助理", "云端想法记录"};
+    static const char* kNames[kToolCount] = {"ORANGEPI", "健康", "双色球"};
+    static const char* kSubs[kToolCount] = {"系统状态监控", "iPhone 健康数据", "近 16 期开奖"};
     for (int i = 0; i < kToolCount; i++) {
         lv_obj_t* row = lv_obj_create(root_);
         lv_obj_set_size(row, 208, 52);
@@ -142,43 +142,6 @@ void ToolsApp::Create(lv_obj_t* parent) {
         mk(rows_[2], 16, 16, 0x4488FF, 32, 26, 8);
         // 蓝球上的白点装饰
         mk(rows_[2], 4, 4, 0xE8E3D3, 38, 32, 2);
-    }
-
-    // 行图标 4:Hermes 面孔(青绿圆脸+双眼,hermes-gadget 风格)
-    {
-        auto mk = [](lv_obj_t* parent, int w, int h, uint32_t color, int x, int y, int r) {
-            lv_obj_t* o = lv_obj_create(parent);
-            lv_obj_set_size(o, w, h);
-            lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
-            lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_width(o, 0, 0);
-            lv_obj_set_style_radius(o, r, 0);
-            lv_obj_set_style_pad_all(o, 0, 0);
-            lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
-            lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_set_pos(o, x, y);
-        };
-        mk(rows_[3], 26, 26, 0x36CFC9, 17, 15, 13);   // 圆脸
-        mk(rows_[3], 5, 5, 0x081120, 23, 24, 2);      // 左眼
-        mk(rows_[3], 5, 5, 0x081120, 32, 24, 2);      // 右眼
-        mk(rows_[3], 8, 3, 0x081120, 26, 33, 1);      // 嘴
-    }
-    {   // 行图标 5:想法灯泡(黄圆+两道底座,idea 风格)
-        auto mk = [](lv_obj_t* parent, int w, int h, uint32_t color, int x, int y, int r) {
-            lv_obj_t* o = lv_obj_create(parent);
-            lv_obj_set_size(o, w, h);
-            lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
-            lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_width(o, 0, 0);
-            lv_obj_set_style_radius(o, r, 0);
-            lv_obj_set_style_pad_all(o, 0, 0);
-            lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
-            lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_set_pos(o, x, y);
-        };
-        mk(rows_[4], 18, 18, 0xF5C542, 21, 14, 9);    // 灯泡圆
-        mk(rows_[4], 10, 3, 0x8a8a8a, 25, 33, 1);     // 底座上
-        mk(rows_[4], 10, 3, 0x8a8a8a, 25, 37, 1);     // 底座下
     }
 
     // 底部按键提示

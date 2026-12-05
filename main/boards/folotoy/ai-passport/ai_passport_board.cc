@@ -288,10 +288,10 @@ private:
                 }
                 // APP=退出即销毁(释放常驻内存);无 APP=一键换主题
                 if (HomeScreen::Get().ExitCurrentApp()) {
-                    // 工具子APP(OrangePi12/健康13/双色球14/Hermes15)退出→回工具文件夹
+                    // 工具子APP(OrangePi12/健康13/双色球14)退出→回工具文件夹
                     // 娱乐子APP(方块6/Flappy7/收音机8)退出→回娱乐文件夹
                     int prev = HomeScreen::Get().last_exited_app();
-                    if (prev == 12 || prev == 13 || prev == 14 || prev == 15 || prev == 17)
+                    if (prev == 12 || prev == 13 || prev == 14)
                         HomeScreen::Get().SwitchApp(11);
                     else if (prev >= 6 && prev <= 8)
                         HomeScreen::Get().SwitchApp(5);
@@ -640,10 +640,10 @@ private:
                 extern int64_t g_ok_longpress_us;
                 g_ok_longpress_us = esp_timer_get_time();
                 if (HomeScreen::Get().ExitCurrentApp()) {
-                    // 工具子APP(OrangePi12/健康13/双色球14/Hermes15)退出→回工具文件夹
+                    // 工具子APP(OrangePi12/健康13/双色球14)退出→回工具文件夹
                     // 娱乐子APP(方块6/Flappy7/收音机8)退出→回娱乐文件夹
                     int prev = HomeScreen::Get().last_exited_app();
-                    if (prev == 12 || prev == 13 || prev == 14 || prev == 15 || prev == 17)
+                    if (prev == 12 || prev == 13 || prev == 14)
                         HomeScreen::Get().SwitchApp(11);
                     else if (prev >= 6 && prev <= 8)
                         HomeScreen::Get().SwitchApp(5);
