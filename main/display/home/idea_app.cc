@@ -296,17 +296,19 @@ static void IdeaRecTask(void* arg) {
 }
 
 // ── 播放任务(流式下载 → codec 直写,radio 模式) ──
+// 走 Pi 中转(明文 LAN):设备 TLS 缓冲 8K 收不了 ECS 16K TLS 记录,
+// 大文件下载中途断——Pi 全速拉 ECS 后转喂(部署见 Pi main.py voice-relay)
 static void IdeaPlayTask(void* arg) {
     char* id = (char*)arg;   // heap 拷贝,任务负责释放
     char url[128];
-    snprintf(url, sizeof(url), "%s/v1/voice/%s", kIdeaBase, id);
+    snprintf(url, sizeof(url),
+             "http://192.168.1.200:8766/api/idea/voice-relay?id=%s", id);
 
     s_failed.store(true);
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.buffer_size = 2048;
     cfg.timeout_ms = 10000;
-    cfg.cert_pem = kIdeaCACert;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         free(id);
@@ -315,7 +317,6 @@ static void IdeaPlayTask(void* arg) {
         vTaskDelete(nullptr);
         return;
     }
-    ApplyAuth(client);
     esp_err_t oerr = esp_http_client_open(client, 0);
     esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
