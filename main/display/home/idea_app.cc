@@ -53,7 +53,7 @@ static constexpr int kSampleRate = 16000;
 static constexpr int kRecMaxSec = 120;               // 录音上限 2 分钟(中转 4MB 限制)
 static constexpr size_t kRingCap = 8192;             // 2 的幂;256ms
 static constexpr int kDurOpts[] = {10, 30, 60, 120};
-static constexpr int kDurN = 5;
+static constexpr int kDurN = 4;
 
 // ── 会话状态 ──
 static std::atomic<bool> s_stop{false};          // app 退出信号
