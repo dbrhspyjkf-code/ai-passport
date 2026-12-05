@@ -134,7 +134,8 @@ static void BuildWavHeader(uint8_t* h) {
     memcpy(h + 40, &kRecBytes, 4);
 }
 
-// ── 录音+上传任务(单任务串行:chunked POST 边录边传) ──
+// ── 录音+上传任务(同一循环内同步 chunked 写——真边录边传;v1 先录后传
+// 会撑爆 8KB 环,320KB 只剩尾部 256ms 且上传空等 12s 超时,实测实锤) ──
 static void IdeaRecTask(void* arg) {
     char url[192];
     uint64_t ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
@@ -144,7 +145,6 @@ static void IdeaRecTask(void* arg) {
              kIdeaBase, (unsigned long long)ms,
              (unsigned)esp_random(), kRecSec, (unsigned long long)ms);
 
-    s_state.store(2);
     s_failed.store(true);   // 失败为默认,成功才清
     esp_http_client_config_t cfg = {};
     cfg.url = url;
@@ -161,77 +161,75 @@ static void IdeaRecTask(void* arg) {
         vTaskDelete(nullptr);
         return;
     }
-    // 10s 录音倒计时(tap 已由 OK 路径开启)
+    if (esp_http_client_open(client, -1) != ESP_OK) {
+        ESP_LOGE(TAG, "open failed");
+        esp_http_client_cleanup(client);
+        s_state.store(0);
+        g_idea_recording.store(false);
+        s_running.store(false);
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    // WAV 头(块 1;尺寸按定长 10s 预写,提前停补静音)
+    uint8_t hdr[44];
+    BuildWavHeader(hdr);
+    esp_http_client_chunk_write_begin(client, sizeof(hdr));
+    esp_http_client_write(client, (const char*)hdr, sizeof(hdr));
+    esp_http_client_chunk_write_end(client, false);
+
+    // 主循环:边录边传,至 10s;OK 再按=提前停(补静音)
+    uint8_t buf[1024];
+    static uint8_t zero[512] = {};
+    size_t sent = sizeof(hdr);
     uint32_t rec_start = now_ms();
     int last_sec = 0;
-    while (!s_rec_stop.load() && now_ms() - rec_start < kRecSec * 1000) {
-        int sec = (int)((now_ms() - rec_start) / 1000);
-        if (sec != last_sec) {
-            last_sec = sec;
-            s_rec_sec.store(sec + 1);
+    bool early = false;
+    while (sent < (size_t)kRecBytes + sizeof(hdr)) {
+        if (!early && (s_rec_stop.load() || now_ms() - rec_start >= kRecSec * 1000)) {
+            early = true;
+            g_idea_recording.store(false);
+            Application::GetInstance().GetAudioService().ForceInputActive(false);
+            s_rec_sec.store(kRecSec);
+            ESP_LOGI(TAG, "capture end (early=%d), padding/uploading", (int)s_rec_stop.load());
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    g_idea_recording.store(false);
-    Application::GetInstance().GetAudioService().ForceInputActive(false);
-    s_rec_sec.store(kRecSec);
-    ESP_LOGI(TAG, "record done (early=%d), uploading", (int)s_rec_stop.load());
-
-    esp_err_t err = esp_http_client_open(client, -1);   // chunked
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "open failed: %d", err);
-    } else {
-        // WAV 头(块 1)
-        uint8_t hdr[44];
-        BuildWavHeader(hdr);
-        esp_http_client_chunk_write_begin(client, sizeof(hdr));
-        esp_http_client_write(client, (const char*)hdr, sizeof(hdr));
+        size_t got = RingPop(buf, sizeof(buf));
+        const uint8_t* p = buf;
+        if (got == 0) {
+            if (!early) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                int sec = (int)((now_ms() - rec_start) / 1000);
+                if (sec != last_sec) {
+                    last_sec = sec;
+                    s_rec_sec.store(sec + 1);
+                }
+                continue;
+            }
+            p = zero;
+            got = sizeof(zero);
+        }
+        size_t remain = (size_t)kRecBytes + sizeof(hdr) - sent;
+        if (got > remain) got = remain;
+        esp_http_client_chunk_write_begin(client, got);
+        int w = esp_http_client_write(client, (const char*)p, got);
         esp_http_client_chunk_write_end(client, false);
-
-        // 边录边传:环数据 → 1KB 块;提前停补静音到 10s
-        uint8_t buf[1024];
-        static uint8_t zero[512] = {};
-        size_t sent = sizeof(hdr);
-        uint32_t loop_start = now_ms();
-        while (sent < (size_t)kRecBytes + sizeof(hdr)) {
-            size_t want = sizeof(buf);
-            size_t got = RingPop(buf, want);
-            const uint8_t* p = buf;
-            if (got == 0) {
-                // 环空:未录满则等数据;已停止(提前停)则补静音
-                if (!s_rec_stop.load() && now_ms() - loop_start < (kRecSec + 2) * 1000) {
-                    vTaskDelay(pdMS_TO_TICKS(10));
-                    continue;
-                }
-                p = zero;
-                got = sizeof(zero);
-                if (got > (size_t)kRecBytes + sizeof(hdr) - sent) {
-                    got = kRecBytes + sizeof(hdr) - sent;
-                }
-            }
-            if (got > (size_t)kRecBytes + sizeof(hdr) - sent) {
-                got = kRecBytes + sizeof(hdr) - sent;
-            }
-            esp_http_client_chunk_write_begin(client, got);
-            int w = esp_http_client_write(client, (const char*)p, got);
-            esp_http_client_chunk_write_end(client, false);
-            if (w < 0) {
-                ESP_LOGE(TAG, "chunk write failed");
-                break;
-            }
-            sent += got;
+        if (w < 0) {
+            ESP_LOGE(TAG, "chunk write failed");
+            break;
         }
-        esp_http_client_chunk_write_end(client, true);   // 终块
+        sent += got;
+    }
+    esp_http_client_chunk_write_end(client, true);   // 终块
+    s_state.store(2);   // 保存中(服务端落盘+组响应)
 
-        esp_http_client_fetch_headers(client);
-        int status = esp_http_client_get_status_code(client);
-        if (status == 200) {
-            s_failed.store(false);
-            s_need_fetch.store(true);
-            ESP_LOGI(TAG, "voice uploaded (%u bytes)", (unsigned)sent);
-        } else {
-            ESP_LOGE(TAG, "upload status=%d", status);
-        }
+    esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    if (status == 200) {
+        s_failed.store(false);
+        s_need_fetch.store(true);
+        ESP_LOGI(TAG, "voice uploaded (%u bytes)", (unsigned)sent);
+    } else {
+        ESP_LOGE(TAG, "upload status=%d", status);
     }
     esp_http_client_cleanup(client);
     s_state.store(0);
@@ -425,8 +423,7 @@ void IdeaApp::RefreshUi() {
     if (st == 1) {
         snprintf(status, sizeof(status), "录音中 %d/%ds", s_rec_sec.load(), kRecSec);
     } else if (st == 2) {
-        if (s_failed.load()) snprintf(status, sizeof(status), "上传失败");
-        else snprintf(status, sizeof(status), "上传中…");
+        snprintf(status, sizeof(status), "保存中…");
     } else if (s_failed.load()) {
         snprintf(status, sizeof(status), "上次上传失败 · OK 重录");
     } else if (cnt < 0) {
