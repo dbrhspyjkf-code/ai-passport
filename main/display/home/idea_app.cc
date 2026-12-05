@@ -173,7 +173,8 @@ static void IdeaRecTask(void* arg) {
     }
     esp_http_client_set_header(client, "Content-Type", "audio/wav");
     ApplyAuth(client);
-    if (esp_http_client_open(client, -1) != ESP_OK) {
+    // 定长 10s:总字节数已知 → Content-Length 模式(设备 chunked 实测被 400)
+    if (esp_http_client_open(client, kRecBytes + 44) != ESP_OK) {
         ESP_LOGE(TAG, "open failed");
         esp_http_client_cleanup(client);
         s_state.store(0);
@@ -186,9 +187,9 @@ static void IdeaRecTask(void* arg) {
     // WAV 头(块 1;尺寸按定长 10s 预写,提前停补静音)
     uint8_t hdr[44];
     BuildWavHeader(hdr);
-    esp_http_client_chunk_write_begin(client, sizeof(hdr));
-    esp_http_client_write(client, (const char*)hdr, sizeof(hdr));
-    esp_http_client_chunk_write_end(client, false);
+    if (esp_http_client_write(client, (const char*)hdr, sizeof(hdr)) < 0) {
+        ESP_LOGE(TAG, "header write failed");
+    }
 
     // 主循环:边录边传,至 10s;OK 再按=提前停(补静音)
     uint8_t buf[1024];
@@ -222,16 +223,13 @@ static void IdeaRecTask(void* arg) {
         }
         size_t remain = (size_t)kRecBytes + sizeof(hdr) - sent;
         if (got > remain) got = remain;
-        esp_http_client_chunk_write_begin(client, got);
         int w = esp_http_client_write(client, (const char*)p, got);
-        esp_http_client_chunk_write_end(client, false);
         if (w < 0) {
             ESP_LOGE(TAG, "chunk write failed");
             break;
         }
         sent += got;
     }
-    esp_http_client_chunk_write_end(client, true);   // 终块
     s_state.store(2);   // 保存中(服务端落盘+组响应)
 
     esp_http_client_fetch_headers(client);
