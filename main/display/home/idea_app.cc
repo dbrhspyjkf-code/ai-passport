@@ -20,6 +20,7 @@
 #include "application.h"
 #include "board.h"
 #include "display.h"
+#include "idle_dim.h"
 #include "audio_codec.h"
 #include "audio_service.h"
 #include "cJSON.h"
@@ -435,6 +436,7 @@ static void IdeaRecTask(void* arg) {
             if (sec != last_sec) {
                 last_sec = sec;
                 s_rec_sec.store(sec);
+                IdleDim::Get().Notify();   // 录音期间不算闲置(OSD 常亮)
             }
         }
         if (!early) return 0;   // 只有 app 退出(s_stop)会走到:放弃,不入库
@@ -457,7 +459,7 @@ static void IdeaRecTask(void* arg) {
     if (client != nullptr) {
         esp_http_client_cleanup(client);   // 失败/退出留下的半截连接
     }
-    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     // 诊断行:drops=环满丢块(每块 10ms) max_write=最长一次写耗时 glitches=消隐的毛刺段数
     bool too_short = captured < kMinBytes;

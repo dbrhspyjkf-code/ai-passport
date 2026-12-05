@@ -11,6 +11,10 @@ static const char* TAG = "IdleDim";
 namespace {
 // 闲置多久后降亮度(毫秒)
 constexpr uint32_t kIdleTimeoutMs = 2 * 60 * 1000;
+// 降亮度后再过 1 分钟息屏(背光 0),同时 WiFi 进省电(MAX_MODEM);
+// 任意按键唤醒时退出省电(PERFORMANCE)——省电跟随屏幕状态,而不是
+// 像 state machine 那样"空闲即省电"(2026-12-05 用户拍板)
+constexpr uint32_t kScreenOffTimeoutMs = kIdleTimeoutMs + 60 * 1000;
 // 降到的亮度(0-100)。只是变暗,不熄灭,避免误以为关机。
 constexpr uint8_t kDimBrightness = 8;
 // 读不到历史亮度时的兜底值(与 Settings 默认一致)
@@ -31,6 +35,10 @@ uint32_t IdleDim::NowMs() {
 void IdleDim::Notify() {
     last_activity_ms_.store(NowMs());
     if (!dimmed_.exchange(false)) return;
+
+    // 从暗屏/息屏唤醒:WiFi 退出省电(息屏时进入,见 Tick)
+    screen_off_.store(false);
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     // 恢复:无条件回到降亮度前的值。即使渐变尚未完成也立即反向,
     // 避免"按键后仍停在暗屏"的情况。
@@ -57,18 +65,30 @@ void IdleDim::Tick() {
     }
 
     const uint32_t idle_ms = NowMs() - last_activity_ms_.load();
-    if (dimmed_.load() || idle_ms < kIdleTimeoutMs) return;
 
-    const uint8_t current = backlight->brightness();
-    if (current <= kDimBrightness) {
-        // 已经是暗的(例如用户手动调低),不必再记一次"恢复目标"
-        dimmed_.store(true);
+    // 阶段 1:降亮度
+    if (!dimmed_.load()) {
+        if (idle_ms < kIdleTimeoutMs) return;
+        const uint8_t current = backlight->brightness();
+        if (current <= kDimBrightness) {
+            // 已经是暗的(例如用户手动调低),不必再记一次"恢复目标"
+            dimmed_.store(true);
+            saved_brightness_.store(current);
+            return;
+        }
         saved_brightness_.store(current);
+        dimmed_.store(true);
+        ESP_LOGI(TAG, "idle %us: dim brightness %u -> %u",
+                 (unsigned)(idle_ms / 1000), current, kDimBrightness);
+        backlight->SetBrightness(kDimBrightness, false);
         return;
     }
-    saved_brightness_.store(current);
-    dimmed_.store(true);
-    ESP_LOGI(TAG, "idle %us: dim brightness %u -> %u",
-             (unsigned)(idle_ms / 1000), current, kDimBrightness);
-    backlight->SetBrightness(kDimBrightness, false);
+
+    // 阶段 2:降亮度 1 分钟后息屏,WiFi 进省电(唤醒时 Notify 退出)
+    if (screen_off_.load() || idle_ms < kScreenOffTimeoutMs) return;
+    screen_off_.store(true);
+    ESP_LOGI(TAG, "idle %us: screen off, wifi power save on",
+             (unsigned)(idle_ms / 1000));
+    backlight->SetBrightness(0, false);
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 }
