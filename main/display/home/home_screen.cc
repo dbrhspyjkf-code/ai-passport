@@ -9,10 +9,7 @@
 #include "esp_log.h"
 
 LV_FONT_DECLARE(font_home_cn_16);
-LV_IMAGE_DECLARE(img_wifi_s1);
-LV_IMAGE_DECLARE(img_wifi_s2);
-LV_IMAGE_DECLARE(img_wifi_s3);
-LV_IMAGE_DECLARE(img_wifi_s4);
+LV_IMAGE_DECLARE(img_wifi);
 
 #define C_BG theme::bg()
 #define C_FG theme::fg()
@@ -49,7 +46,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     // 顶行左:WiFi 扇形图标(小智同款,强度换图);右:电量文本
     wifi_icon_ = lv_image_create(root_);
     if (wifi_icon_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
-    lv_image_set_src(wifi_icon_, &img_wifi_s4);
+    lv_image_set_src(wifi_icon_, &img_wifi);
     lv_obj_set_pos(wifi_icon_, 8, 10);
     battery_label_ = lv_label_create(root_);
     if (battery_label_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
@@ -202,18 +199,7 @@ void HomeScreen::RebuildTheme() {
 
 void HomeScreen::RefreshStatus(int rssi, int battery, bool charging) {
     if (root_ == nullptr) return;
-    // WiFi 强度换图:>-55 满 / -55..-67 / -67..-79 / 其余最弱
-    static const lv_image_dsc_t* kWifiImgs[4] = {
-        &img_wifi_s1, &img_wifi_s2, &img_wifi_s3, &img_wifi_s4};
-    static int s_last_lit = -1;
-    int lit = 1;
-    if (rssi >= -55) lit = 4;
-    else if (rssi >= -67) lit = 3;
-    else if (rssi >= -79) lit = 2;
-    if (lit != s_last_lit && wifi_icon_ != nullptr) {
-        lv_image_set_src(wifi_icon_, kWifiImgs[lit - 1]);
-        s_last_lit = lit;
-    }
+    (void)rssi;   // WiFi 图标为静态定稿造型(点+2弧),不随强度变化
     if (battery_label_ != nullptr) {
         char buf[16];
         snprintf(buf, sizeof(buf), charging ? "%d%%+" : "%d%%", battery);
