@@ -148,11 +148,11 @@ static void BuildWavHeader(uint8_t* h) {
 // 会撑爆 8KB 环,320KB 只剩尾部 256ms 且上传空等 12s 超时,实测实锤) ──
 static void IdeaRecTask(void* arg) {
     char url[192];
-    uint64_t ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
+    unsigned char rid[6];
+    esp_fill_random(rid, sizeof(rid));   // id 须匹配服务端 ^[0-9a-f]{6,32}$
     snprintf(url, sizeof(url),
-             "%s/v1/voice/%llu-%08x?dur=%d",
-             kIdeaBase, (unsigned long long)ms,
-             (unsigned)esp_random(), kRecSec);
+             "%s/v1/voice/%02x%02x%02x%02x%02x%02x?dur=%d",
+             kIdeaBase, rid[0], rid[1], rid[2], rid[3], rid[4], rid[5], kRecSec);
 
     s_failed.store(true);   // 失败为默认,成功才清
     esp_http_client_config_t cfg = {};
