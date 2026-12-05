@@ -50,7 +50,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     wifi_icon_ = lv_image_create(root_);
     if (wifi_icon_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
     lv_image_set_src(wifi_icon_, &img_wifi_s4);
-    lv_obj_set_pos(wifi_icon_, 10, 13);
+    lv_obj_set_pos(wifi_icon_, 8, 10);
     battery_label_ = lv_label_create(root_);
     if (battery_label_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
     lv_obj_set_style_text_font(battery_label_, &font_home_cn_16, 0);
