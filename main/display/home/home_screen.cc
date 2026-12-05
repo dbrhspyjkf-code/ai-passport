@@ -128,7 +128,7 @@ bool HomeScreen::HandleLauncherKey(int key) {
             LauncherHighlight();
             return true;
         case 2:
-            SwitchApp(sel_ == 0 ? 15 : 16);
+            SwitchApp(sel_ == 0 ? 15 : (sel_ == 1 ? 16 : 17));
             return true;
         default:
             return false;
