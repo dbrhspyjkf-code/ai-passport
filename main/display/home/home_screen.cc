@@ -28,6 +28,7 @@
 #include "opi_app.h"
 #include "health_app.h"
 #include "lottery_app.h"
+#include "hermes_app.h"
 #include "finance_app.h"
 #include "tetris_app.h"
 #include "flappy_app.h"
@@ -363,9 +364,9 @@ void HomeScreen::LauncherHighlight() {
 
 void HomeScreen::SwitchApp(int idx) {
     // APP 索引:0=金融 1=邮件 2=答案之书 3=播放器(Sonos/HomePod) 4=计时,
-    // 5=娱乐文件夹,6=方块,7=Flappy,8=收音机,9=AI新闻,10=播放文件夹,
-    // 11=工具文件夹,12=OrangePi
-    // (3/8 由播放文件夹进入;2/6/7 由娱乐文件夹进入;9/12 由工具文件夹进入;
+    // 5=娱乐文件夹,6=方块,7=Flappy,8=收音机,9=AI新闻(已移除),10=播放文件夹,
+    // 11=工具文件夹,12=OrangePi,13=健康,14=双色球,15=Hermes
+    // (3/8 由播放文件夹进入;2/6/7 由娱乐文件夹进入;12/13/14/15 由工具文件夹进入;
     //  启动栏 6 格见 HandleLauncherKey 的 kSlotApp;current_app_ 记真实占用者)
     // 已退出(Leave 后 active_=false)的同一 APP 允许重新进入
     if (idx == current_app_) {
@@ -385,6 +386,7 @@ void HomeScreen::SwitchApp(int idx) {
             case 12: alive = OpiApp::Get().Active(); break;
             case 13: alive = HealthApp::Get().Active(); break;
             case 14: alive = LotteryApp::Get().Active(); break;
+            case 15: alive = HermesApp::Get().Active(); break;
             default: break;
         }
         if (alive) return;   // 确实还在运行,跳过
@@ -407,6 +409,7 @@ void HomeScreen::SwitchApp(int idx) {
                 case 12: OpiApp::Get().Destroy(); break;
             case 13: HealthApp::Get().Destroy(); break;
             case 14: LotteryApp::Get().Destroy(); break;
+            case 15: HermesApp::Get().Destroy(); break;
                 default: break;
             }
             lvgl_port_unlock();
@@ -454,6 +457,9 @@ void HomeScreen::SwitchApp(int idx) {
     } else if (idx == 14) {
         LotteryApp::Get().Create(parent);
         LotteryApp::Get().Enter();
+    } else if (idx == 15) {
+        HermesApp::Get().Create(parent);
+        HermesApp::Get().Enter();
     } else {
         RadioApp::Get().Create(parent);
         RadioApp::Get().Enter();
@@ -481,6 +487,7 @@ bool HomeScreen::ExitCurrentApp() {
             case 12: OpiApp::Get().Destroy(); break;
             case 13: HealthApp::Get().Destroy(); break;
             case 14: LotteryApp::Get().Destroy(); break;
+            case 15: HermesApp::Get().Destroy(); break;
             default: break;
         }
         lvgl_port_unlock();

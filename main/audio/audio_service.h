@@ -161,9 +161,17 @@ public:
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
+
+    // Hermes 对讲:麦克风原始 PCM 观察钩子。ReadAudioData 是 16kHz
+    // 麦克风数据的唯一咽喉(唤醒词喂食同源),tap 仅观察不改行为——
+    // 唤醒词引擎照常运行,输入任务不会停摆。n = 交错样本总数,
+    // channels = 每样本通道数(本板 mono)。 nullptr=卸载。
+    using InputTap = void (*)(const int16_t* samples, size_t n, int channels);
+    static void SetInputTap(InputTap tap) { s_input_tap_ = tap; }
     void SetModelsList(srmodel_list_t* models_list);
 
 private:
+    static InputTap s_input_tap_;
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
     std::unique_ptr<AudioEngine> audio_engine_;

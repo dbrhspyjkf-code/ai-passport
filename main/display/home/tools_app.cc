@@ -1,4 +1,4 @@
-// tools_app.cc —— 工具文件夹选择屏实现(新闻/OrangePi)。
+// tools_app.cc —— 工具文件夹选择屏实现(OrangePi/健康/双色球/Hermes)。
 #include "theme.h"
 #include "tools_app.h"
 
@@ -40,9 +40,9 @@ void ToolsApp::Create(lv_obj_t* parent) {
     lv_label_set_text(title, "工具");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
 
-    // 三个条目行(图标左,名称+说明右)
-    static const char* kNames[kToolCount] = {"ORANGEPI", "健康", "双色球"};
-    static const char* kSubs[kToolCount] = {"系统状态监控", "iPhone 健康数据", "近 16 期开奖"};
+    // 条目行(图标左,名称+说明右)
+    static const char* kNames[kToolCount] = {"ORANGEPI", "健康", "双色球", "Hermes"};
+    static const char* kSubs[kToolCount] = {"系统状态监控", "iPhone 健康数据", "近 16 期开奖", "局域网语音助理"};
     for (int i = 0; i < kToolCount; i++) {
         lv_obj_t* row = lv_obj_create(root_);
         lv_obj_set_size(row, 208, 52);
@@ -117,9 +117,9 @@ void ToolsApp::Create(lv_obj_t* parent) {
             lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_set_pos(r, x, y);
         };
-        mk(rows_[2], 14, 12, 0xFF3B30, 18, 20);    // 左半圆
-        mk(rows_[2], 14, 12, 0xFF3B30, 32, 20);    // 右半圆
-        mk(rows_[2], 26, 14, 0xFF3B30, 19, 28);    // 下部方块
+        mk(rows_[1], 14, 12, 0xFF3B30, 18, 20);    // 左半圆
+        mk(rows_[1], 14, 12, 0xFF3B30, 32, 20);    // 右半圆
+        mk(rows_[1], 26, 14, 0xFF3B30, 19, 28);    // 下部方块
     }
 
     // 行图标 3:双色球(红圆+蓝圆重叠,彩票风)
@@ -137,11 +137,31 @@ void ToolsApp::Create(lv_obj_t* parent) {
             lv_obj_set_pos(o, x, y);
         };
         // 红球(大,左)
-        mk(rows_[3], 22, 22, 0xFF5050, 18, 18, 11);
+        mk(rows_[2], 22, 22, 0xFF5050, 18, 18, 11);
         // 蓝球(小,右下,部分重叠)
-        mk(rows_[3], 16, 16, 0x4488FF, 32, 26, 8);
+        mk(rows_[2], 16, 16, 0x4488FF, 32, 26, 8);
         // 蓝球上的白点装饰
-        mk(rows_[3], 4, 4, 0xE8E3D3, 38, 32, 2);
+        mk(rows_[2], 4, 4, 0xE8E3D3, 38, 32, 2);
+    }
+
+    // 行图标 4:Hermes 面孔(青绿圆脸+双眼,hermes-gadget 风格)
+    {
+        auto mk = [](lv_obj_t* parent, int w, int h, uint32_t color, int x, int y, int r) {
+            lv_obj_t* o = lv_obj_create(parent);
+            lv_obj_set_size(o, w, h);
+            lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+            lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(o, 0, 0);
+            lv_obj_set_style_radius(o, r, 0);
+            lv_obj_set_style_pad_all(o, 0, 0);
+            lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+            lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_pos(o, x, y);
+        };
+        mk(rows_[3], 26, 26, 0x36CFC9, 17, 15, 13);   // 圆脸
+        mk(rows_[3], 5, 5, 0x081120, 23, 24, 2);      // 左眼
+        mk(rows_[3], 5, 5, 0x081120, 32, 24, 2);      // 右眼
+        mk(rows_[3], 8, 3, 0x081120, 26, 33, 1);      // 嘴
     }
 
     // 底部按键提示
@@ -176,7 +196,7 @@ void ToolsApp::HandleKey(int key) {
             Highlight();
             break;
         case 2: { // OK:进入选中工具(SwitchApp 会销毁本文件夹)
-            int idx = sel_ == 0 ? 12 : sel_ == 1 ? 13 : 14;
+            int idx = sel_ == 0 ? 12 : sel_ == 1 ? 13 : sel_ == 2 ? 14 : 15;
             HomeScreen::Get().SwitchApp(idx);
             break;
         }

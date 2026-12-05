@@ -4,6 +4,7 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "display/home/home_screen.h"
+#include "display/home/hermes_app.h"
 #include "display.h"
 #include "esp_heap_caps.h"
 #include "mcp_server.h"
@@ -919,6 +920,12 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    // Hermes 对讲占用会话期(协议已拆/codec 被 TTS 直写独占):
+    // 忽略唤醒词,检测保持运行(输入任务不停摆),退出 APP 后恢复
+    if (HermesApp::Get().Active()) {
+        return;
+    }
+
     if (!protocol_) {
         return;
     }

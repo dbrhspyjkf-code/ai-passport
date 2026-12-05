@@ -21,6 +21,7 @@
 #include "display/home/opi_app.h"
 #include "display/home/health_app.h"
 #include "display/home/lottery_app.h"
+#include "display/home/hermes_app.h"
 #include "display/home/theme.h"
 #include "display/idle_dim.h"
 #include "esp_lvgl_port.h"
@@ -238,6 +239,14 @@ private:
                     }
                     return;
                 }   // 健康:UP/DOWN 无功能,消费
+                auto& hermesU = HermesApp::Get();
+                if (hermesU.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        hermesU.HandleKey(0);   // Hermes:音量+
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 auto& timerU = TimerApp::Get();
                 if (timerU.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -284,10 +293,10 @@ private:
                 }
                 // APP=退出即销毁(释放常驻内存);无 APP=一键换主题
                 if (HomeScreen::Get().ExitCurrentApp()) {
-                    // 工具子APP(新闻9/OrangePi12/健康13/双色球14)退出→回工具文件夹
+                    // 工具子APP(OrangePi12/健康13/双色球14/Hermes15)退出→回工具文件夹
                     // 娱乐子APP(方块6/Flappy7/收音机8)退出→回娱乐文件夹
                     int prev = HomeScreen::Get().last_exited_app();
-                    if (prev == 12 || prev == 13 || prev == 14)
+                    if (prev == 12 || prev == 13 || prev == 14 || prev == 15)
                         HomeScreen::Get().SwitchApp(11);
                     else if (prev >= 6 && prev <= 8)
                         HomeScreen::Get().SwitchApp(5);
@@ -383,6 +392,14 @@ private:
                     }
                     return;
                 }   // 健康:UP/DOWN 无功能,消费
+                auto& hermesD = HermesApp::Get();
+                if (hermesD.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        hermesD.HandleKey(1);   // Hermes:音量-
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 auto& timerD = TimerApp::Get();
                 if (timerD.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -441,6 +458,14 @@ private:
                 if (radioDL.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                         radioDL.HandleKey(4);   // 收音机:长按 DOWN=下一台
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& hermesDL = HermesApp::Get();
+                if (hermesDL.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        hermesDL.HandleKey(5);   // Hermes:取消当前对话
                         lvgl_port_unlock();
                     }
                     return;
@@ -553,6 +578,22 @@ private:
                     }
                     return;
                 }
+                auto& lotteryOK = LotteryApp::Get();
+                if (lotteryOK.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        lotteryOK.HandleKey(2);   // 双色球:刷新
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& hermesOK = HermesApp::Get();
+                if (hermesOK.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        hermesOK.HandleKey(2);   // Hermes:说话/发送
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 auto& timerOK = TimerApp::Get();
                 if (timerOK.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -608,10 +649,10 @@ private:
                 extern int64_t g_ok_longpress_us;
                 g_ok_longpress_us = esp_timer_get_time();
                 if (HomeScreen::Get().ExitCurrentApp()) {
-                    // 工具子APP(新闻9/OrangePi12/健康13/双色球14)退出→回工具文件夹
+                    // 工具子APP(OrangePi12/健康13/双色球14/Hermes15)退出→回工具文件夹
                     // 娱乐子APP(方块6/Flappy7/收音机8)退出→回娱乐文件夹
                     int prev = HomeScreen::Get().last_exited_app();
-                    if (prev == 12 || prev == 13 || prev == 14)
+                    if (prev == 12 || prev == 13 || prev == 14 || prev == 15)
                         HomeScreen::Get().SwitchApp(11);
                     else if (prev >= 6 && prev <= 8)
                         HomeScreen::Get().SwitchApp(5);

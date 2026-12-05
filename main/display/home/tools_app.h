@@ -1,8 +1,8 @@
 #pragma once
 
-// tools_app —— 工具文件夹选择屏(新闻/OrangePi)。
-// 主页第 7 格入口;内部条目经 SwitchApp 进入(9=新闻 11=OrangePi),
-// 切换即销毁本文件夹(与 GamesApp 同生命周期模式)。
+// tools_app —— 工具文件夹选择屏(OrangePi/健康/双色球/Hermes)。
+// 主页第 6 格入口;内部条目经 SwitchApp 进入(12=OrangePi 13=健康 14=双色球
+// 15=Hermes),切换即销毁本文件夹(与 GamesApp 同生命周期模式)。
 
 #include "lvgl.h"
 
@@ -25,7 +25,7 @@ public:
 private:
     ToolsApp() = default;
 
-    static const int kToolCount = 4;   // 新闻 / OrangePi / 健康
+    static const int kToolCount = 4;   // ORANGEPI / 健康 / 双色球 / Hermes
     bool active_ = false;
     int sel_ = 0;
     lv_obj_t* root_ = nullptr;

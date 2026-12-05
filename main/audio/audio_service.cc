@@ -27,6 +27,8 @@
 
 #define TAG "AudioService"
 
+AudioService::InputTap AudioService::s_input_tap_ = nullptr;
+
 AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
 
 AudioService::~AudioService() {
@@ -278,6 +280,11 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     }
     audio_debugger_->Feed(data);
 #endif
+
+    // Hermes 对讲观察钩子(仅观察;空指针零开销)
+    if (s_input_tap_ != nullptr) {
+        s_input_tap_(data.data(), data.size(), codec_->input_channels());
+    }
 
     return true;
 }
