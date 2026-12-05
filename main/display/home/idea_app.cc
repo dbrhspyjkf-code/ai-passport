@@ -88,7 +88,7 @@ static std::atomic<bool> g_idea_recording{false};
 static std::mutex s_ui_mu;
 struct IdeaEnt {
     bool voice = false;
-    bool playable = false;   // vct=audio/wav
+    bool playable = false;   // 语音条目恒可播(Pi 中转 ffmpeg 转码)
     int dur = 0;
     uint32_t ts = 0;
     char id[20];
@@ -311,9 +311,16 @@ static void RingClear() {
 // 不手停时循环因字节发完先退出,没走到关采集)
 static void IdeaRecTask(void* arg) {
     // 大缓冲用堆、任务内生命周期:函数级 static 会常驻 .bss,合体固件
-    // 开机激活低谷(最小 0.5K)经不起这 16KB(2026-12-05 实锤)
-    uint8_t* zero = (uint8_t*)calloc(1, 8000);
-    uint8_t* stage = (uint8_t*)malloc(8000);
+    // 开机激活低谷(最小 0.5K)经不起。zero 只需 512B(填零按块写);
+    // stage 阶梯 6144/4096——碎片堆 largest 常 ~7.7K,两块 8000 拿不出
+    // (=用户见到的"录音内存不足",2026-12-05)
+    uint8_t* zero = (uint8_t*)calloc(1, 512);
+    uint8_t* stage = (uint8_t*)malloc(6144);
+    size_t stage_cap = 6144;
+    if (stage == nullptr) {
+        stage = (uint8_t*)malloc(4096);
+        stage_cap = 4096;
+    }
     if (zero == nullptr || stage == nullptr) {
         free(zero);
         free(stage);
@@ -438,12 +445,12 @@ static void IdeaRecTask(void* arg) {
                 ESP_LOGI(TAG, "capture end (stop=%d) %us", (int)s_rec_stop.load(),
                          (unsigned)(captured / ((size_t)kSampleRate * 2)));
             }
-            size_t got = RingPop(stage + slen, sizeof(stage) - slen);
+            size_t got = RingPop(stage + slen, stage_cap - slen);
             if (got) {
                 slen += got;
                 captured += got;
             }
-            if (slen == sizeof(stage)) {
+            if (slen == stage_cap) {
                 if (!send(stage, slen)) return 0;
                 slen = 0;
                 continue;
@@ -466,7 +473,7 @@ static void IdeaRecTask(void* arg) {
         // zero 缓冲只有 8KB:补零必须分块,否则 send 会越过缓冲读内存
         while (seg_sent > 0) {
             size_t n = kSegBytes - seg_sent;
-            if (n > sizeof(zero)) n = sizeof(zero);
+            if (n > 512) n = 512;
             if (!send(zero, n)) return 0;
         }
         if (!open_part(captured < kMinBytes ? 2 : 1)) return 0;
@@ -548,6 +555,7 @@ static void IdeaPlayTask(void* arg) {
     codec->EnableOutput(true);
     static uint8_t buf[2048];
     size_t skipped = 0;      // 跳过 WAV 头
+    bool riff_ok = false;    // 直连回退可能拿到未转码流:首块校验 RIFF
     bool failed = true;      // 只有干净收尾/用户停止才清
     int eagain_streak = 0;
     while (true) {
@@ -576,6 +584,15 @@ static void IdeaPlayTask(void* arg) {
         }
         eagain_streak = 0;
         if (n == 0) { failed = false; break; }   // EOF=正常结束
+        if (!riff_ok) {
+            riff_ok = n >= 4 && buf[0] == 'R' && buf[1] == 'I' &&
+                      buf[2] == 'F' && buf[3] == 'F';
+            if (!riff_ok) {
+                ESP_LOGE(TAG, "play: stream is not WAV (direct fallback)");
+                failed = true;
+                break;
+            }
+        }
         size_t off = 0;
         if (skipped < 44) {
             size_t skip = 44 - skipped;
@@ -786,9 +803,9 @@ static void IdeaFetchTask(void* arg) {
                 }
                 const cJSON* ii = cJSON_GetObjectItem(it, "id");
                 if (cJSON_IsString(ii)) snprintf(e.id, sizeof(e.id), "%s", ii->valuestring);
-                const cJSON* vc = cJSON_GetObjectItem(it, "vct");
-                e.playable = voice && cJSON_IsString(vc) &&
-                             strncmp(vc->valuestring, "audio/wav", 9) == 0;
+                // 所有语音条目可播:Pi 播放中转对非 wav(webm/mp3/ogg)
+                // 会 ffmpeg 现场转 16k mono wav 再回设备
+                e.playable = voice;
                 n++;
             }
         }
@@ -1216,8 +1233,8 @@ void IdeaApp::RefreshUi() {
                      (unsigned)(tm_info.tm_mon + 1), (unsigned)tm_info.tm_mday,
                      (unsigned)tm_info.tm_hour, (unsigned)tm_info.tm_min);
             if (ent.voice) {
-                snprintf(lines[i], sizeof(lines[i]), "%s [语音%ds]%s",
-                         tbuf, ent.dur, ent.playable ? "" : "*");
+                snprintf(lines[i], sizeof(lines[i]), "%s [语音%ds]",
+                         tbuf, ent.dur);
             } else {
                 char snippet[40];
                 snprintf(snippet, sizeof(snippet), "%.32s", ent.text);
