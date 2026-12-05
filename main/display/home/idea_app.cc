@@ -879,7 +879,7 @@ void IdeaApp::HandleKey(int key) {
             }
             break;
         }
-        case 6:   // 双击 OK:录音开始/停止(任意行;先停播放)
+        case 6: { // 双击 OK:录音开始/停止(任意行;先停播放)
             if (st == 1) {
                 s_rec_stop.store(true);   // 停止录音(上传)
                 break;
