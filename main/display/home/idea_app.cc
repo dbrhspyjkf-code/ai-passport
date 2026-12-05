@@ -837,11 +837,20 @@ void IdeaApp::HandleKey(int key) {
                     s_play_stop.store(false);
                     s_play_alive.store(true);
                     s_state.store(3);
-                    if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, id, 1, nullptr) != pdPASS) {
-                        free(id);
-                        s_play_alive.store(false);
-                        s_state.store(0);
+                    ESP_LOGI(TAG, "play start: id=%s", id);
+                    TaskHandle_t th = nullptr;
+                    if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, id, 1, &th) != pdPASS) {
+                        ESP_LOGW(TAG, "play create fail (largest=%u), retry 300ms",
+                                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+                        vTaskDelay(pdMS_TO_TICKS(300));
+                        if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, id, 1, &th) != pdPASS) {
+                            ESP_LOGE(TAG, "play create fail x2");
+                            free(id);
+                            s_play_alive.store(false);
+                            s_state.store(0);
+                        }
                     }
+                    (void)th;
                 }
             }
             break;
@@ -881,20 +890,29 @@ void IdeaApp::HandleKey(int key) {
                 StartSession();
                 if (s_ring == nullptr) break;
             }
-            if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, nullptr) == pdPASS) {
-                s_rec_alive.store(true);
-                s_state.store(1);
-                s_rec_stop.store(false);
-                s_rec_sec.store(0);
-                s_failed.store(false);
-                RingClear();
-                g_idea_recording.store(true);
-                Application::GetInstance().GetAudioService().ForceInputActive(true);
+            TaskHandle_t rec_th = nullptr;
+            if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
+                ESP_LOGW(TAG, "rec create fail (largest=%u), retry 300ms",
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+                vTaskDelay(pdMS_TO_TICKS(300));
+                if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
+                    ESP_LOGE(TAG, "rec create fail x2");
+                    break;
+                }
+            }
+            (void)rec_th;
+            s_rec_alive.store(true);
+            s_state.store(1);
+            s_rec_stop.store(false);
+            s_rec_sec.store(0);
+            s_failed.store(false);
+            RingClear();
+            g_idea_recording.store(true);
+            Application::GetInstance().GetAudioService().ForceInputActive(true);
+            {
                 auto* codec = Board::GetInstance().GetAudioCodec();
                 s_saved_in_gain = codec->input_gain();
                 codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
-            } else {
-                ESP_LOGE(TAG, "rec task create failed");
             }
             break;
         default:
