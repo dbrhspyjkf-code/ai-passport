@@ -25,7 +25,7 @@ public:
 private:
     ToolsApp() = default;
 
-    static const int kToolCount = 4;   // ORANGEPI / 健康 / 双色球 / Hermes
+    static const int kToolCount = 5;   // ORANGEPI / 健康 / 双色球 / Hermes
     bool active_ = false;
     int sel_ = 0;
     lv_obj_t* root_ = nullptr;

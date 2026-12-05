@@ -310,6 +310,24 @@ static void RingClear() {
 // EnableOutput 永远拿不到锁 → "播放中按 OK 没反应"(2026-12-05 实锤:录满
 // 不手停时循环因字节发完先退出,没走到关采集)
 static void IdeaRecTask(void* arg) {
+    // 大缓冲用堆、任务内生命周期:函数级 static 会常驻 .bss,合体固件
+    // 开机激活低谷(最小 0.5K)经不起这 16KB(2026-12-05 实锤)
+    uint8_t* zero = (uint8_t*)calloc(1, 8000);
+    uint8_t* stage = (uint8_t*)malloc(8000);
+    if (zero == nullptr || stage == nullptr) {
+        free(zero);
+        free(stage);
+        ESP_LOGE(TAG, "rec buffers alloc failed");
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        snprintf(s_status, sizeof(s_status), "内存不足");
+        Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
+        g_idea_recording.store(false);
+        Application::GetInstance().GetAudioService().ForceInputActive(false);
+        s_state.store(0);
+        s_rec_alive.store(false);
+        vTaskDelete(nullptr);
+        return;
+    }
     char base_url[160];
     unsigned char rid[6];
     esp_fill_random(rid, sizeof(rid));   // id 须匹配服务端 ^[0-9a-f]{6,32}$
@@ -401,14 +419,12 @@ static void IdeaRecTask(void* arg) {
     auto run = [&]() -> int {
         if (!open_part(0)) return 0;
         // 段 0 起手 500ms 静音占位(丢麦克风冷启动 DC 冲击;期间清环弃采)
-        static uint8_t zero[8000] = {};
         for (size_t sent = 0; sent < kSilBytes; sent += 512) {
             if (!send(zero, kSilBytes - sent < 512 ? kSilBytes - sent : (size_t)512)) return 0;
             RingClear();
             vTaskDelay(pdMS_TO_TICKS(10));
         }
 
-        static uint8_t stage[8000];
         size_t slen = 0;
         int last_sec = -1;
         bool early = false;    // 采集结束(停录/到上限)
@@ -485,6 +501,8 @@ static void IdeaRecTask(void* arg) {
     Application::GetInstance().GetAudioService().ForceInputActive(false);
     s_state.store(0);
     s_rec_alive.store(false);
+    free(zero);
+    free(stage);
     vTaskDelete(nullptr);
 }
 
@@ -640,13 +658,17 @@ static void IdeaFetchTask(void* arg) {
         return;
     }
     // 列表带完整文字内容:长文字想法会把小缓冲撑爆(JSON 截断→解析失败→
-    // 列表全空)。堆上拿 8KB(只在拉取期间占用),拿不到退回 4KB 静态缓冲
-    static char body_fallback[4096];
+    // 列表全空)。堆上拿 8KB(只在拉取期间占用);拿不到直接报失败,
+    // 不设静态回退(4KB 常驻 bss 会压开机低谷)
     char* body = (char*)malloc(8192);
     size_t body_cap = 8192;
     if (body == nullptr) {
-        body = body_fallback;
-        body_cap = sizeof(body_fallback);
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        snprintf(s_status, sizeof(s_status), "内存不足");
+        s_count = -2;
+        s_fetching.store(false);
+        vTaskDelete(nullptr);
+        return;
     }
     static bool tz_done = false;
     if (!tz_done) {
@@ -749,7 +771,7 @@ static void IdeaFetchTask(void* arg) {
     s_fetching.store(false);
     ESP_LOGI(TAG, "list fetched: %d/%d entries, %d bytes (buf %u)", n, total, len,
              (unsigned)body_cap);
-    if (body != body_fallback) free(body);
+    free(body);
     vTaskDelete(nullptr);
 }
 
