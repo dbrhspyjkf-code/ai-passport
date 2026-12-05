@@ -91,8 +91,7 @@ void GlmService::FormatReset(char* buf, int cap) {
     // Tab5 同语义: 显示重置时刻的本地时钟时间(HH:MM),非倒计时。
     // (设备钟曾被 ota.cc 污染为本地伪 epoch;现在修好了,reset 是 UTC,
     //  localtime 需要 TZ=CST 才能转出北京时刻。)
-    static bool tz_set = false;
-    if (!tz_set) { setenv("TZ", "CST-8", 1); tzset(); tz_set = true; }
+    // TZ 已在 app_main 开机单线程阶段设置(并发 setenv 死锁环境锁,已根除)
     time_t t = (time_t)(reset / 1000);
     struct tm tv;
     localtime_r(&t, &tv);

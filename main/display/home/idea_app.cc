@@ -318,8 +318,10 @@ static void IdeaRecTask(void* arg) {
         free(zero);
         free(stage);
         ESP_LOGE(TAG, "rec buffers alloc failed");
-        std::lock_guard<std::mutex> lk(s_ui_mu);
-        snprintf(s_status, sizeof(s_status), "内存不足");
+        {
+            std::lock_guard<std::mutex> lk(s_ui_mu);
+            snprintf(s_status, sizeof(s_status), "内存不足");
+        }   // 锁先释放再删任务(泄漏教训同 fetch)
         Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
         g_idea_recording.store(false);
         Application::GetInstance().GetAudioService().ForceInputActive(false);
@@ -650,32 +652,43 @@ static void IdeaDelTask(void* arg) {
 static void IdeaFetchTask(void* arg) {
     s_fetching.store(true);
     if (!TokenReady()) {
-        std::lock_guard<std::mutex> lk(s_ui_mu);
-        snprintf(s_status, sizeof(s_status), "未配置 token");
-        s_count = -2;
-        s_fetching.store(false);
-        vTaskDelete(nullptr);
+        {
+            std::lock_guard<std::mutex> lk(s_ui_mu);
+            snprintf(s_status, sizeof(s_status), "未配置 token");
+            s_count = -2;
+            s_fetching.store(false);
+        }   // ⚠ 锁必须先释放再 vTaskDelete:任务删除不跑栈对象析构,
+        vTaskDelete(nullptr);   // 锁内删除=锁永久泄漏(48bb198 冻结实锤)
         return;
     }
     // 列表带完整文字内容:长文字想法会把小缓冲撑爆(JSON 截断→解析失败→
     // 列表全空)。堆上拿 8KB(只在拉取期间占用);拿不到直接报失败,
     // 不设静态回退(4KB 常驻 bss 会压开机低谷)
-    char* body = (char*)malloc(8192);
-    size_t body_cap = 8192;
+    ESP_LOGI(TAG, "fetch task run: free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+    // body 缓冲降级阶梯:任务自己的 8K 栈刚从堆里拿走,最大连续块常只剩
+    // ~7.7K——malloc(8192) 必失败且失败路径曾锁内 vTaskDelete(锁泄漏=冻结)
+    char* body = nullptr;
+    size_t body_cap = 0;
+    for (size_t want : {8192U, 6144U, 4096U}) {
+        body = (char*)malloc(want);
+        if (body != nullptr) {
+            body_cap = want;
+            break;
+        }
+    }
     if (body == nullptr) {
-        std::lock_guard<std::mutex> lk(s_ui_mu);
-        snprintf(s_status, sizeof(s_status), "内存不足");
-        s_count = -2;
-        s_fetching.store(false);
+        {
+            std::lock_guard<std::mutex> lk(s_ui_mu);
+            snprintf(s_status, sizeof(s_status), "内存不足");
+            s_count = -2;
+            s_fetching.store(false);
+        }
         vTaskDelete(nullptr);
         return;
     }
-    static bool tz_done = false;
-    if (!tz_done) {
-        setenv("TZ", "CST-8", 1);
-        tzset();
-        tz_done = true;
-    }
+    // TZ 已在 app_main 开机单线程阶段设置(并发 setenv 会死锁环境锁)
     int len = 0;
     esp_http_client_config_t cfg = {};
     std::string url = std::string(kIdeaBase) + "/v1/notes?limit=20";
@@ -684,11 +697,13 @@ static void IdeaFetchTask(void* arg) {
     cfg.buffer_size = 1024;
     cfg.cert_pem = kIdeaCACert;
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    ESP_LOGI(TAG, "fetch init done");
     if (h == nullptr) {
         ESP_LOGE(TAG, "fetch: http init failed");
     } else {
         ApplyAuth(h);
         esp_err_t oerr = esp_http_client_open(h, 0);
+        ESP_LOGI(TAG, "fetch open=%s", esp_err_to_name(oerr));
         if (oerr == ESP_OK) {
             esp_http_client_fetch_headers(h);
             int status = esp_http_client_get_status_code(h);
@@ -967,6 +982,13 @@ void IdeaApp::Create(lv_obj_t* parent) {
 
     ui_timer_ = lv_timer_create([](lv_timer_t*) { IdeaApp::Get().RefreshUi(); }, 300, nullptr);
     lv_timer_pause(ui_timer_);
+    // 诊断:LVGL 任务心跳(跑在 LVGL 任务上;停止打印=LVGL 任务卡死)
+    static lv_timer_t* s_hb = lv_timer_create([](lv_timer_t* t) {
+        static int n = 0;
+        bool ok = heap_caps_check_integrity_all(true);
+        ESP_LOGI("idea", "lvgl heartbeat #%d heap_ok=%d", ++n, (int)ok);
+    }, 5000, nullptr);
+    (void)s_hb;
 
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
 }
@@ -986,6 +1008,9 @@ void IdeaApp::fail() {
 
 void IdeaApp::RefreshUi() {
     if (root_ == nullptr || status_label_ == nullptr) return;
+    static int s_dbg_refresh = 0;
+    bool dbg = ++s_dbg_refresh <= 30;   // 诊断:前 30 次打印步进
+    if (dbg) ESP_LOGI(TAG, "refresh #%d enter", s_dbg_refresh);
 
     // 播放中双击了 OK:等播放任务退净再开录。录音与播放不能重叠——读麦
     // 任务(优先级 8)会占住 codec 内部锁,播放任务拿不到锁就卡在收尾
@@ -1033,6 +1058,7 @@ void IdeaApp::RefreshUi() {
         }
     }
 
+    if (dbg) ESP_LOGI(TAG, "refresh #%d step2 status=%s", s_dbg_refresh, status);
     if (strcmp(status, s_last_status) != 0) {
         lv_label_set_text(status_label_, status);
         snprintf(s_last_status, sizeof(s_last_status), "%s", status);
@@ -1064,6 +1090,7 @@ void IdeaApp::RefreshUi() {
         }
     }
 
+    if (dbg) ESP_LOGI(TAG, "refresh #%d step3", s_dbg_refresh);
     // 播放 OSD:播放中显示(边框恒定不闪——用户反馈;动画只剩声波层 300ms
     // 闪烁),计时每秒更新,进度条按已喂 codec 字节数/条目总字节数走
     // (条目 dur 为 0 时进度条不动)
@@ -1180,6 +1207,7 @@ void IdeaApp::RefreshUi() {
         }
     }
 
+    if (dbg) ESP_LOGI(TAG, "refresh #%d step4", s_dbg_refresh);
     const bool sel_changed = (sel_ != s_last_sel || top_ != s_last_top);
     for (int i = 0; i < kViewRows; i++) {
         if (rows_[i] == nullptr || labels_[i] == nullptr) continue;
@@ -1205,6 +1233,7 @@ void IdeaApp::RefreshUi() {
     }
     s_last_sel = sel_;
     s_last_top = top_;
+    if (dbg) ESP_LOGI(TAG, "refresh #%d exit", s_dbg_refresh);
 }
 
 void IdeaApp::StartSession() {

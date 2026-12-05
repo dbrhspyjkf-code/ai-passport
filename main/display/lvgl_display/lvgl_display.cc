@@ -259,6 +259,16 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
             s_poller_configured = true;
         }
         bool now_idle = (app.GetDeviceState() == kDeviceStateIdle);
+        // 诊断:堆完整性周期校验(冻结排查;check 自带错误打印)
+        {
+            static int s_diag = 0;
+            if (++s_diag % 15 == 0) {
+                bool ok = heap_caps_check_integrity_all(true);
+                ESP_LOGI("lvgl", "diag#%d heap_ok=%d free=%u largest=%u", s_diag, (int)ok,
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+            }
+        }
         // 闲置 2 分钟自动降亮度(1Hz 推进;按键按下会立即唤醒)
         IdleDim::Get().Tick();
         bool player_on = PlayerApp::Get().Active();
