@@ -65,6 +65,7 @@ static size_t s_head = 0, s_tail = 0;
 
 // 列表文本(fetch 任务写,UI 读)
 static std::mutex s_list_mu;
+static float s_saved_in_gain = 30.0f;   // 录音期增益提升前的原值
 static char s_list[1200];
 static bool s_list_dirty = false;
 
@@ -198,6 +199,26 @@ static void IdeaRecTask(void* arg) {
     uint32_t rec_start = now_ms();
     int last_sec = 0;
     bool early = false;
+
+    // 麦克风冷启动:codec 输入刚被省电策略重启,偏置电容充电 ~300ms 全饱和
+    // 直流冲击(实测削顶噪声),加上 TLS 握手期的陈旧积压——头部 500ms 一律
+    // 写静音占位,期间丢弃环数据(时间轴不变,总长恒 10s)
+    {
+        size_t sent_sil = 0;
+        const size_t sil_total = kSampleRate / 2 * 2;   // 500ms
+        while (sent_sil < sil_total) {
+            size_t n = sizeof(zero);
+            if (n > sil_total - sent_sil) n = sil_total - sent_sil;
+            esp_http_client_write(client, (const char*)zero, n);
+            sent_sil += n;
+            {
+                std::lock_guard<std::mutex> lk(s_ring_mu);
+                s_head = s_tail = 0;   // 持续丢弃握手期/偏置期数据
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        sent += sil_total;
+    }
     while (sent < (size_t)kRecBytes + sizeof(hdr)) {
         if (!early && (s_rec_stop.load() || now_ms() - rec_start >= kRecSec * 1000)) {
             early = true;
@@ -242,6 +263,7 @@ static void IdeaRecTask(void* arg) {
         ESP_LOGE(TAG, "upload status=%d", status);
     }
     esp_http_client_cleanup(client);
+    Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
     s_state.store(0);
     s_running.store(false);
     vTaskDelete(nullptr);
@@ -521,6 +543,7 @@ void IdeaApp::StartSession() {
 void IdeaApp::StopSession() {
     AudioService::SetInputTap(nullptr);
     Application::GetInstance().GetAudioService().ForceInputActive(false);
+    Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
     g_idea_recording.store(false);
     s_stop.store(true);
     s_rec_stop.store(true);
@@ -609,6 +632,9 @@ void IdeaApp::HandleKey(int key) {
                 }
                 g_idea_recording.store(true);
                 Application::GetInstance().GetAudioService().ForceInputActive(true);
+                auto* codec = Board::GetInstance().GetAudioCodec();
+                s_saved_in_gain = codec->input_gain();
+                codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
             } else {
                 ESP_LOGE(TAG, "rec task create failed");
             }
