@@ -312,7 +312,10 @@ static void IdeaFetchTask(void* arg) {
                     dur = cJSON_IsNumber(du) ? du->valueint : 0;
                 }
                 const cJSON* tx = cJSON_GetObjectItem(it, "text");
-                ents[n].ts = (uint32_t)ct->valuedouble;   // noteserver ts=秒
+                // ts 单位不一致: voice=毫秒, text=秒 → 归一到秒
+                double tv = ct->valuedouble;
+                if (tv > 1e12) tv /= 1000.0;
+                ents[n].ts = (uint32_t)tv;
                 ents[n].voice = voice;
                 ents[n].dur = dur;
                 ents[n].text = cJSON_IsString(tx) ? tx->valuestring : "";
