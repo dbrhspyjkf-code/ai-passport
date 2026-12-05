@@ -37,6 +37,7 @@ set(SOURCES "audio/audio_codec.cc"
             # "display/home/pod_app.cc" (merged into player_app)
             "display/home/font_pixel_clock.c"
             "display/home/font_home_cn_16.c"
+            "display/home/img_hermes_avatar.c"
             "protocols/protocol.cc"
             "protocols/text_glyph_payload.cc"
             "protocols/mqtt_protocol.cc"

@@ -31,18 +31,12 @@ private:
     bool active_ = false;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* status_label_ = nullptr;
-    lv_obj_t* chat_label_ = nullptr;    // "你: … / H: …"(出生即 216px 宽)
+    lv_obj_t* chat_label_ = nullptr;    // "你: … / H: …"(出生即固定尺寸)
     lv_obj_t* pair_label_ = nullptr;    // 配对码大字(点阵数字)
     lv_obj_t* hint_label_ = nullptr;
-    // 动画头像(Tab5 orb 脸移植;C3 纪律:出生即终尺寸,动效只靠
-    // set_pos/隐藏切换/样式色,禁 set_size——本机改宽度不渲染)
-    lv_obj_t* orb_ring_ = nullptr;      // 外呼吸环(透明底,状态色描边)
-    lv_obj_t* orb_ = nullptr;           // 圆脸
-    lv_obj_t* eye_l_ = nullptr;
-    lv_obj_t* eye_r_ = nullptr;
-    lv_obj_t* mouth_ = nullptr;         // 闭/小嘴(常驻尺寸)
-    lv_obj_t* mouth_open_ = nullptr;    // 张嘴(说话/录音期与小嘴交替)
-    lv_obj_t* mouth_smile_ = nullptr;   // 笑(收到回答后 1.6s)
+    // 头像(hermes.png → RGB565A8 资源)。动效纪律:set_pos/样式色/透明度
+    // 可用(描边状态色+说话抖动),禁 set_size——本机改尺寸不渲染。
+    lv_obj_t* avatar_ = nullptr;
     lv_timer_t* ui_timer_ = nullptr;    // 150ms:刷文本 + 头像动画
     lv_timer_t* restore_timer_ = nullptr;  // 退出收尾:等任务退净→重建协议/poller
     lv_timer_t* enter_timer_ = nullptr;    // 重入:等旧会话退净→StartSession
