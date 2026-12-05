@@ -1,8 +1,9 @@
 // idea_app.cc —— 想法(ECS noteserver;列表选择/流式播放/录音上传/删除)。
 //
 // C3 资源纪律:
-//   - 录音: mic tap → 8KB 环 → 8KB staging 攒满整段写(≥MSS 序列绕开
-//     Nagle 小包停滞);Content-Length 定长 POST 到 Pi 上传中转(明文 LAN),
+//   - 录音: mic tap → 毛刺消隐(20ms 延迟线)→ 8KB 环 → 8KB staging 攒满整段写
+//     (≥MSS 序列绕开 Nagle 小包停滞);Content-Length 定长 POST 到 Pi 上传中转
+//     (明文 LAN),
 //     Pi 收完包 WAV 头转投 noteserver;body=500ms 静音占位(丢麦克风冷启动
 //     DC 冲击)+ 音频,提前停补静音;时长长按 UP 轮换(10/30/60/120s,
 //     中转 4MB 限制)
@@ -74,6 +75,8 @@ static std::atomic<bool> s_playing{false};
 static std::mutex s_ring_mu;
 static uint8_t* s_ring = nullptr;
 static size_t s_head = 0, s_tail = 0;
+static std::atomic<uint32_t> s_tap_bytes{0};   // 进环总字节(录音诊断)
+static std::atomic<uint32_t> s_tap_drop{0};    // 环满丢弃的块数(每块 10ms)
 
 static std::atomic<bool> g_idea_recording{false};
 
@@ -110,35 +113,167 @@ static void ApplyAuth(esp_http_client_handle_t h) {
     esp_http_client_set_header(h, "Authorization", bearer);
 }
 
+// ── I2S 毛刺消隐 ──
+// 实测(2026-12-05,录音逐样本):每次 WiFi 突发发送(8KB staging 一写,每
+// 250ms)前后 I2S/ES8311 短暂失步 1~5ms,采到数字垃圾——精确 0 串、常数
+// 16331/16911/-16341、反号悬跃样本;听感=规律的"咚"(用户:背景规律杂音)。
+// 硬件干扰软件挡不住,在录音入口按数字签名识别并消隐,语音靠"无签名→
+// 回滚"放行:
+//   起判(任一): ① 幅度>max(2000,2×包络) 且单样本 4 倍跳变
+//              ② 前一样本精确为 0 且幅度>2000
+//              ③ 连续 3 对"反号、都>3000、幅度悬殊≥1.5×"的样本(回溯 3 个)
+//   收尾: 连续 3 个 ≤2000 → 查签名(有=保留消隐,无=回滚还原);
+//         满 160 样本(10ms)仍未回低 = 真语音起点 → 回滚
+//   签名: 精确 0/-1 | |v|∈[31900,32700) | 16331/16911 附近 ±70 |
+//         上述反号对≥3 | run 前紧邻 ≥2 个精确 0
+// 320 样本(20ms)延迟线保证样本出队时已有定论。离线用 4 段实录验证:
+// 周期尖峰 11/8/3/11 个 → 仅剩真实语音起点,删除样本 0.3%~1.0%
+static constexpr uint32_t kBlankDelay = 320;
+static constexpr int kBlankLow = 2000;
+static constexpr uint32_t kBlankRunMax = 160;
+static int16_t s_dl[kBlankDelay];
+static uint8_t s_dlf[kBlankDelay];
+static uint32_t s_dl_pos = 0;         // 绝对样本序号
+static bool s_blank = false;
+static uint32_t s_blank_start = 0;
+static int s_lowrun = 0, s_env = 0, s_prev_a = 0, s_prev_v = 0;
+static int s_alt = 0, s_zeros = 0, s_pre_zeros = 0;
+static bool s_blank_armed = false;
+static std::atomic<uint32_t> s_glitch_cnt{0};
+
+// 反号、都>3000、幅度悬殊≥1.5× 的一对样本(垃圾特征;真实高频语音相邻
+// 反号样本幅度相近)
+static inline bool AltPair(int v, int pv) {
+    int av = v < 0 ? -v : v;
+    int apv = pv < 0 ? -pv : pv;
+    int hi = av > apv ? av : apv;
+    int lo = av < apv ? av : apv;
+    return v * pv < 0 && lo > 3000 && hi * 2 >= lo * 3;
+}
+
+// 消隐 run 是否带数字签名(见上)
+static bool RunIsGlitch(uint32_t s, uint32_t e) {
+    int al = 0;
+    for (uint32_t j = s; j <= e; ++j) {
+        int v = s_dl[j % kBlankDelay];
+        int av = v < 0 ? -v : v;
+        if (v == 0 || v == -1) return true;
+        if (av >= 31900 && av < 32700) return true;
+        if ((av >= 16250 && av <= 16420) || (av >= 16850 && av <= 16950)) return true;
+        if (j > s) {
+            al = AltPair(v, s_dl[(j - 1) % kBlankDelay]) ? al + 1 : 0;
+            if (al >= 3) return true;
+        }
+    }
+    return s_pre_zeros >= 2;
+}
+
+// 入队一个样本;延迟线满后每入一个出一个(out 有效时返回 true)
+static inline bool BlankPush(int16_t v, int16_t& out) {
+    int x = v < 0 ? -v : v;
+    int thr = s_env * 2 > kBlankLow ? s_env * 2 : kBlankLow;
+    bool flag = false;
+    s_alt = AltPair(v, s_prev_v) ? s_alt + 1 : 0;
+    if (!s_blank) {
+        int32_t start = -1;
+        if ((x > thr && s_prev_a * 4 < x) || (x > kBlankLow && s_prev_a == 0)) {
+            start = (int32_t)s_dl_pos;
+        } else if (s_alt >= 3) {
+            start = (int32_t)s_dl_pos - 3;
+            for (int32_t j = start; j < (int32_t)s_dl_pos; ++j) s_dlf[j % kBlankDelay] = 1;
+        }
+        if (start >= 0) {
+            s_blank = true;
+            s_blank_start = (uint32_t)start;
+            s_lowrun = 0;
+            s_pre_zeros = s_zeros ? s_zeros + (int)(s_dl_pos - (uint32_t)start) : 0;
+        } else {
+            s_env = x > s_env - 20 ? x : s_env - 20;
+            if (s_env < 0) s_env = 0;
+        }
+    }
+    if (s_blank) {
+        flag = true;
+        s_lowrun = x <= kBlankLow ? s_lowrun + 1 : 0;
+        uint32_t n = s_dl_pos - s_blank_start + 1;
+        if (s_lowrun >= 3 || n >= kBlankRunMax) {
+            bool keep = s_lowrun >= 3 && RunIsGlitch(s_blank_start, s_dl_pos);
+            if (keep) {
+                s_glitch_cnt.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                for (uint32_t j = s_blank_start; j < s_dl_pos; ++j) s_dlf[j % kBlankDelay] = 0;
+                flag = false;
+                if (s_lowrun < 3) s_env = x;   // 真语音起点:包络跟上
+            }
+            s_blank = false;
+        }
+    }
+    s_prev_a = x;
+    s_prev_v = v;
+    // 放在起判之后:起判时 s_zeros = 前一样本为止的连续精确 0 数
+    s_zeros = v == 0 ? s_zeros + 1 : 0;
+
+    // 出队必须先于入队写同槽
+    bool have = false;
+    if (s_dl_pos >= kBlankDelay) {
+        uint32_t j = s_dl_pos - kBlankDelay;
+        out = s_dlf[j % kBlankDelay] ? (int16_t)0 : s_dl[j % kBlankDelay];
+        have = true;
+    }
+    s_dl[s_dl_pos % kBlankDelay] = v;
+    s_dlf[s_dl_pos % kBlankDelay] = flag ? 1 : 0;
+    ++s_dl_pos;
+    return have;
+}
+
 // ── 麦克风 tap(AudioInputTask 每读 10ms 调一次) ──
 static void IdeaMicTap(const int16_t* samples, size_t n, int channels) {
-    if (!g_idea_recording.load(std::memory_order_relaxed)) return;
-    const int16_t* src = samples;
-    size_t count = n;
-    if (channels == 2) {
-        static int16_t mono[160];
-        count = n / 2;
-        if (count > 160) count = 160;
-        for (size_t i = 0; i < count; ++i) mono[i] = samples[i * 2];
-        src = mono;
+    if (!g_idea_recording.load(std::memory_order_relaxed)) {
+        s_blank_armed = false;   // 不在录音:下次起录先复位消隐器
+        return;
     }
+    if (!s_blank_armed) {
+        memset(s_dl, 0, sizeof(s_dl));
+        memset(s_dlf, 0, sizeof(s_dlf));
+        s_dl_pos = 0;
+        s_blank = false;
+        s_blank_start = 0;
+        s_lowrun = s_env = s_prev_a = s_prev_v = 0;
+        s_alt = s_zeros = s_pre_zeros = 0;
+        s_blank_armed = true;
+        s_glitch_cnt.store(0);
+    }
+    static int16_t filt[320];   // 消隐输出(比原始晚 20ms 出延迟线)
+    size_t count = 0;
+    const size_t step = channels >= 1 ? (size_t)channels : 1;
+    for (size_t i = 0; i < n && count < 320; i += step) {
+        if (BlankPush(samples[i], filt[count])) ++count;
+    }
+    if (count == 0) return;
     size_t len = count * 2;
     std::lock_guard<std::mutex> lk(s_ring_mu);
     if (s_ring == nullptr) return;
     size_t used = s_head - s_tail;
-    if (kRingCap - used < len) return;   // 满:丢新
+    if (kRingCap - used < len) {   // 满:丢新
+        s_tap_drop.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     size_t pos = s_head & (kRingCap - 1);
     size_t first = kRingCap - pos;
     if (first > len) first = len;
-    memcpy(s_ring + pos, src, first);
-    if (len > first) memcpy(s_ring, src + first, len - first);
+    memcpy(s_ring + pos, filt, first);
+    if (len > first) memcpy(s_ring, (const uint8_t*)filt + first, len - first);
     s_head += len;
+    s_tap_bytes.fetch_add((uint32_t)len, std::memory_order_relaxed);
 }
 
+// 部分读:环里有多少取多少。不能"攒够 len 才给"——那样每个发送周期环都会
+// 逼近满(8192 里攒 8000),任何一点调度抖动就丢块
 static size_t RingPop(uint8_t* dst, size_t len) {
     std::lock_guard<std::mutex> lk(s_ring_mu);
     size_t used = s_head - s_tail;
-    if (used < len) return 0;
+    if (used < len) len = used;
+    if (len == 0) return 0;
     size_t pos = s_tail & (kRingCap - 1);
     size_t first = kRingCap - pos;
     if (first > len) first = len;
@@ -154,6 +289,20 @@ static void RingClear() {
 }
 
 // ── 录音+上传任务(Content-Length 定长流式上传;8KB staging 绕 Nagle) ──
+
+// 起手失败收尾(连接没建立/请求头没发出去):复原增益/省电/状态后自删
+static void RecAbort(esp_http_client_handle_t client) {
+    if (client != nullptr) {
+        esp_http_client_cleanup(client);
+    }
+    Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    s_state.store(0);
+    g_idea_recording.store(false);
+    s_rec_alive.store(false);
+    vTaskDelete(nullptr);
+}
+
 static void IdeaRecTask(void* arg) {
     int plan = s_rec_plan.load();
     char url[160];
@@ -168,6 +317,11 @@ static void IdeaRecTask(void* arg) {
              rid[0], rid[1], rid[2], rid[3], rid[4], rid[5]);
 
     s_failed.store(true);
+    s_tap_bytes.store(0);
+    s_tap_drop.store(0);
+    // 录音期关 WiFi 省电:MAX_MODEM 下下行 TCP ACK 要等信标醒才收,而一次
+    // 8000B 写 > 5760 发送窗,尾巴要等 ACK 才能发——写阻塞期间环一直在涨
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.method = HTTP_METHOD_POST;
@@ -177,11 +331,7 @@ static void IdeaRecTask(void* arg) {
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         ESP_LOGE(TAG, "http init failed");
-        Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
-        s_state.store(0);
-        g_idea_recording.store(false);
-        s_rec_alive.store(false);
-        vTaskDelete(nullptr);
+        RecAbort(client);
         return;
     }
     esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
@@ -190,12 +340,7 @@ static void IdeaRecTask(void* arg) {
     // "下一请求"→ 400+复位
     if (esp_http_client_open(client, (int)((size_t)kSampleRate * plan * 2)) != ESP_OK) {
         ESP_LOGE(TAG, "open failed");
-        esp_http_client_cleanup(client);
-        Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
-        s_state.store(0);
-        g_idea_recording.store(false);
-        s_rec_alive.store(false);
-        vTaskDelete(nullptr);
+        RecAbort(client);
         return;
     }
 
@@ -225,8 +370,10 @@ static void IdeaRecTask(void* arg) {
     static uint8_t stage[8000];
     size_t slen = 0;
     uint32_t rec_start = now_ms();
+    uint32_t wmax = 0;      // 最长一次 socket 写耗时(诊断:写阻塞=环涨)
     int last_sec = 0;
     bool early = false;
+    bool write_fail = false;
     while (sent < kTotalBytes && !s_stop.load()) {
         if (!early && (s_rec_stop.load() || now_ms() - rec_start >= rec_ms)) {
             early = true;
@@ -256,18 +403,30 @@ static void IdeaRecTask(void* arg) {
             }
         }
         if (slen > kTotalBytes - sent) slen = kTotalBytes - sent;
+        uint32_t wt = now_ms();
         int w = esp_http_client_write(client, (const char*)stage, slen);
+        if (now_ms() - wt > wmax) wmax = now_ms() - wt;
         if (w < 0) {
             ESP_LOGE(TAG, "stage write failed");
+            write_fail = true;
             break;
         }
         sent += slen;
         slen = 0;
     }
     s_state.store(2);   // 保存中
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
-    esp_http_client_fetch_headers(client);
-    int status = esp_http_client_get_status_code(client);
+    int status = 0;
+    if (!write_fail) {
+        esp_http_client_fetch_headers(client);
+        status = esp_http_client_get_status_code(client);
+    }
+    // 诊断行:drops=环满丢块(每块 10ms) max_write=最长一次写耗时 glitches=消隐的毛刺段数
+    ESP_LOGI(TAG, "rec done: status=%d sent=%u tap_bytes=%u drops=%u max_write=%lums glitches=%u",
+             status, (unsigned)sent, (unsigned)s_tap_bytes.load(),
+             (unsigned)s_tap_drop.load(), (unsigned long)wmax,
+             (unsigned)s_glitch_cnt.load());
     if (status == 200) {
         s_failed.store(false);
         s_need_fetch.store(true);
