@@ -1,11 +1,17 @@
-// idea_app.cc —— 想法(Pi 本地库 /api/idea/*;录音边录边 chunked 上传)。
+// idea_app.cc —— 想法(ECS noteserver;列表选择/流式播放/录音上传/删除)。
 //
 // C3 资源纪律:
-//   - 无大缓冲(Tab5 的 1.9MB PSRAM 攒盘不可复制):mic tap → 8KB 环 →
-//     上传任务边录边 esp_http_client chunked 写,定长 10s,提前停补静音
-//     (WAV 头按 10s 预写,尾部静音;dur 恒 10)
-//   - 会话期 ResetProtocol 拆 MQTT/TLS;退出 restore 定时器重建(hermes 同款)
-//   - LVGL 对象 5 个,rx/任务不碰 LVGL,UI 定时器 300ms 刷文本
+//   - 录音: mic tap → 8KB 环 → 8KB staging 攒满整段 TLS 写(≥MSS 绕开
+//     Nagle 小包停滞——1KB 小包每写卡 ~250ms=环容量→周期性丢段咔嗒);
+//     chunked 边录边传,时长可选最长 300s,WAV 头按计划时长预写,
+//     提前停补静音;头部 500ms 静音占位(麦克风冷启动 DC 冲击+握手积压)
+//   - 播放: GET /v1/voice/<id> 流式下载 → codec->OutputData(I2S 阻塞
+//     节流,radio 模式),仅 audio/wav 可播
+//   - 删除: DELETE /v1/notes/<id>
+//   - 会话期 ResetProtocol 拆小智协议;退出 restore 定时器重建
+//
+// 按键: UP/DOWN 选行;OK=行0 开始/停止录音、语音行 播放/停止;
+//       DOWN 长按=行0 轮换时长、条目行 删除;长按 OK=退出(全局惯例)
 
 #include "idea_app.h"
 #include "idea_ca.h"
@@ -30,9 +36,9 @@
 #include <atomic>
 #include <cstring>
 #include <cstdio>
-#include <mutex>
 #include <ctime>
 #include <cstdlib>
+#include <mutex>
 
 LV_FONT_DECLARE(font_home_cn_16);
 
@@ -43,37 +49,48 @@ LV_FONT_DECLARE(font_home_cn_16);
 #define C_DIM theme::dim()
 
 static constexpr const char* kIdeaBase = "https://oneapp.apisz.top";
-static constexpr int kRecSec = 10;                 // 定长录音秒数
-static constexpr size_t kRingCap = 8192;           // 2 的幂;256ms @16k
 static constexpr int kSampleRate = 16000;
-static constexpr int kRecBytes = kSampleRate * kRecSec * 2;   // 320000
+static constexpr int kRecMaxSec = 300;               // 录音上限 5 分钟
+static constexpr size_t kRingCap = 8192;             // 2 的幂;256ms
+static constexpr int kDurOpts[] = {10, 30, 60, 180, 300};
+static constexpr int kDurN = 5;
 
 // ── 会话状态 ──
-static std::atomic<bool> s_running{false};   // 录音/上传任务存活
-static std::atomic<bool> s_stop{false};      // 退出信号
-static std::atomic<int> s_state{0};          // 0 空闲 1 录音中 2 上传中
-static std::atomic<int> s_rec_sec{0};        // 已录秒数(倒计时显示用)
-static std::atomic<bool> s_rec_stop{false};  // 提前停止(OK 再按)
+static std::atomic<bool> s_stop{false};          // app 退出信号
+static std::atomic<int> s_state{0};              // 0 空闲 1 录音 2 保存 3 播放
+static std::atomic<int> s_rec_sec{0};
+static std::atomic<int> s_rec_plan{10};          // 计划时长(秒)
+static std::atomic<bool> s_rec_stop{false};
 static std::atomic<bool> s_failed{false};
-static std::atomic<int> s_count{-1};         // 列表条数(-1=未拉取)
 static std::atomic<bool> s_fetching{false};
 static std::atomic<bool> s_need_fetch{false};
+static std::atomic<bool> s_rec_alive{false};     // 录音任务存活
+static std::atomic<bool> s_play_alive{false};
+static std::atomic<bool> s_del_alive{false};
+static std::atomic<bool> s_play_stop{false};
+static std::atomic<bool> s_playing{false};
 
-// 麦克风环(tap 写 → 上传任务读;互斥锁简单可靠)
 static std::mutex s_ring_mu;
 static uint8_t* s_ring = nullptr;
 static size_t s_head = 0, s_tail = 0;
 
-// 列表文本(fetch 任务写,UI 读)
-static std::mutex s_list_mu;
-static float s_saved_in_gain = 30.0f;   // 录音期增益提升前的原值
-static char s_list[1200];
-static bool s_list_dirty = false;
+static std::atomic<bool> g_idea_recording{false};
 
-// RefreshUi 上次已显示文本(LVGL 线程独占;Create 清零——标签重进是
-// 新建对象,缓存残留旧文本会跳过更新,hermes 字幕同款坑)
-static char s_last_status[96];
-static char s_last_list[1200];
+// ── 条目数据(fetch 任务填拷贝,LVGL 读) ──
+static std::mutex s_ui_mu;
+struct IdeaEnt {
+    bool voice = false;
+    bool playable = false;   // vct=audio/wav
+    int dur = 0;
+    uint32_t ts = 0;
+    char id[20];
+    char text[64];
+};
+static IdeaEnt s_ents[9];
+static int s_ent_n = 0;
+static char s_status[96];        // 任务侧状态文本(删除/格式提示等)
+static int s_count = -1;
+static float s_saved_in_gain = 30.0f;
 
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
 
@@ -86,8 +103,6 @@ static void ApplyAuth(esp_http_client_handle_t h) {
 }
 
 // ── 麦克风 tap(AudioInputTask 每读 10ms 调一次) ──
-static std::atomic<bool> g_idea_recording{false};
-
 static void IdeaMicTap(const int16_t* samples, size_t n, int channels) {
     if (!g_idea_recording.load(std::memory_order_relaxed)) return;
     const int16_t* src = samples;
@@ -125,10 +140,16 @@ static size_t RingPop(uint8_t* dst, size_t len) {
     return len;
 }
 
-// ── WAV 头(44B,定长 10s) ──
-static void BuildWavHeader(uint8_t* h) {
+static void RingClear() {
+    std::lock_guard<std::mutex> lk(s_ring_mu);
+    s_head = s_tail = 0;
+}
+
+// WAV 头(44B;尺寸按计划时长预写,提前停补静音,播放器容错截断)
+static void BuildWavHeader(uint8_t* h, int plan_sec) {
+    uint32_t databytes = (uint32_t)kSampleRate * plan_sec * 2;
     memcpy(h, "RIFF", 4);
-    uint32_t riff = 36 + kRecBytes;
+    uint32_t riff = 36 + databytes;
     memcpy(h + 4, &riff, 4);
     memcpy(h + 8, "WAVEfmt ", 8);
     uint32_t fmt = 16;
@@ -143,20 +164,19 @@ static void BuildWavHeader(uint8_t* h) {
     memcpy(h + 32, &align, 2);
     memcpy(h + 34, &bits, 2);
     memcpy(h + 36, "data", 4);
-    memcpy(h + 40, &kRecBytes, 4);
+    memcpy(h + 40, &databytes, 4);
 }
 
-// ── 录音+上传任务(同一循环内同步 chunked 写——真边录边传;v1 先录后传
-// 会撑爆 8KB 环,320KB 只剩尾部 256ms 且上传空等 12s 超时,实测实锤) ──
+// ── 录音+上传任务(chunked 边录边传;8KB staging 绕 Nagle) ──
 static void IdeaRecTask(void* arg) {
-    char url[192];
+    int plan = s_rec_plan.load();
+    char url[160];
     unsigned char rid[6];
     esp_fill_random(rid, sizeof(rid));   // id 须匹配服务端 ^[0-9a-f]{6,32}$
-    snprintf(url, sizeof(url),
-             "%s/v1/voice/%02x%02x%02x%02x%02x%02x?dur=%d",
-             kIdeaBase, rid[0], rid[1], rid[2], rid[3], rid[4], rid[5], kRecSec);
+    snprintf(url, sizeof(url), "%s/v1/voice/%02x%02x%02x%02x%02x%02x?dur=%d",
+             kIdeaBase, rid[0], rid[1], rid[2], rid[3], rid[4], rid[5], plan);
 
-    s_failed.store(true);   // 失败为默认,成功才清
+    s_failed.store(true);
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.method = HTTP_METHOD_POST;
@@ -167,92 +187,88 @@ static void IdeaRecTask(void* arg) {
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         ESP_LOGE(TAG, "http init failed");
+        Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
         s_state.store(0);
         g_idea_recording.store(false);
-        s_running.store(false);
+        s_rec_alive.store(false);
         vTaskDelete(nullptr);
         return;
     }
     esp_http_client_set_header(client, "Content-Type", "audio/wav");
     ApplyAuth(client);
-    // 定长 10s:总字节数已知 → Content-Length 模式(设备 chunked 实测被 400)
-    if (esp_http_client_open(client, kRecBytes + 44) != ESP_OK) {
+    if (esp_http_client_open(client, -1) != ESP_OK) {
         ESP_LOGE(TAG, "open failed");
         esp_http_client_cleanup(client);
+        Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
         s_state.store(0);
         g_idea_recording.store(false);
-        s_running.store(false);
+        s_rec_alive.store(false);
         vTaskDelete(nullptr);
         return;
     }
 
-    // WAV 头(块 1;尺寸按定长 10s 预写,提前停补静音)
+    // WAV 头(计划时长尺寸;提前停补静音,播放器容错截断)
     uint8_t hdr[44];
-    BuildWavHeader(hdr);
-    if (esp_http_client_write(client, (const char*)hdr, sizeof(hdr)) < 0) {
-        ESP_LOGE(TAG, "header write failed");
-    }
+    BuildWavHeader(hdr, plan);
+    esp_http_client_chunk_write_begin(client, sizeof(hdr));
+    esp_http_client_write(client, (const char*)hdr, sizeof(hdr));
+    esp_http_client_chunk_write_end(client, false);
 
-    // 主循环:边录边攒 8KB staging 整块再写(≥MSS 序列绕开 Nagle 小包
-    // 停滞——1KB 小包每写被 Nagle 卡 ~250ms ≈ 环容量 → 周期性丢段,
-    // 实锤"有节奏的杂音");OK 再按=提前停(补静音)
-    static uint8_t stage[8000];
+    // 头部 500ms 静音占位(麦克风冷启动 DC 冲击 + TLS 握手积压丢弃)
     static uint8_t zero[512] = {};
     size_t sent = sizeof(hdr);
+    size_t sent_sil = 0;
+    const size_t sil_total = (size_t)kSampleRate / 2 * 2;
+    while (sent_sil < sil_total) {
+        size_t n = sizeof(zero);
+        if (n > sil_total - sent_sil) n = sil_total - sent_sil;
+        esp_http_client_write(client, (const char*)zero, n);
+        sent_sil += n;
+        RingClear();
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    // 主循环:边录边攒 8KB staging 整段写(≥MSS 序列绕开 Nagle)
+    static uint8_t stage[8000];
     size_t slen = 0;
     uint32_t rec_start = now_ms();
     int last_sec = 0;
     bool early = false;
-
-    // 麦克风冷启动:codec 输入刚被省电策略重启,偏置电容充电 ~300ms 全饱和
-    // 直流冲击(实测削顶噪声),加上 TLS 握手期的陈旧积压——头部 500ms 一律
-    // 写静音占位,期间丢弃环数据(时间轴不变,总长恒 10s)
-    {
-        size_t sent_sil = 0;
-        const size_t sil_total = kSampleRate / 2 * 2;   // 500ms
-        while (sent_sil < sil_total) {
-            size_t n = sizeof(zero);
-            if (n > sil_total - sent_sil) n = sil_total - sent_sil;
-            esp_http_client_write(client, (const char*)zero, n);
-            sent_sil += n;
-            {
-                std::lock_guard<std::mutex> lk(s_ring_mu);
-                s_head = s_tail = 0;   // 持续丢弃握手期/偏置期数据
-            }
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        sent += sil_total;
-    }
-    const size_t kTotalBytes = (size_t)kRecBytes + sizeof(hdr);
-    while (sent < kTotalBytes) {
-        if (!early && (s_rec_stop.load() || now_ms() - rec_start >= kRecSec * 1000)) {
+    // chunked 流:录到计划时长或用户提前停即结束(不补静音——WAV 头为
+    // 计划尺寸的占位,播放器按实际 EOF 截断;dur 元数据≈计划时长)
+    while (!s_stop.load()) {
+        if (!early && (s_rec_stop.load() || now_ms() - rec_start >= plan * 1000)) {
             early = true;
             g_idea_recording.store(false);
             Application::GetInstance().GetAudioService().ForceInputActive(false);
-            s_rec_sec.store(kRecSec);
-            ESP_LOGI(TAG, "capture end (early=%d), padding/uploading", (int)s_rec_stop.load());
+            s_rec_sec.store(plan);
+            ESP_LOGI(TAG, "capture end (early=%d), finishing upload", (int)s_rec_stop.load());
         }
-        // 攒 stage
         size_t got = RingPop(stage + slen, sizeof(stage) - slen);
         if (got) slen += got;
-        if (!early && slen < sizeof(stage)) {
-            if (got == 0) vTaskDelay(pdMS_TO_TICKS(10));
-            int sec = (int)((now_ms() - rec_start) / 1000);
-            if (sec != last_sec) {
-                last_sec = sec;
-                s_rec_sec.store(sec + 1);
+        if (slen < sizeof(stage)) {
+            if (!early) {
+                if (got == 0) vTaskDelay(pdMS_TO_TICKS(10));
+                int sec = (int)((now_ms() - rec_start) / 1000);
+                if (sec != last_sec) {
+                    last_sec = sec;
+                    s_rec_sec.store(sec + 1);
+                }
+                continue;
             }
-            continue;
+            // early 且环已空:把残段写完就收流
+            if (slen > 0) {
+                esp_http_client_chunk_write_begin(client, slen);
+                esp_http_client_write(client, (const char*)stage, slen);
+                esp_http_client_chunk_write_end(client, false);
+                sent += slen;
+                slen = 0;
+            }
+            break;
         }
-        // early: 零填满 stage(凑总长)
-        while (slen < sizeof(stage)) {
-            size_t n = sizeof(zero);
-            if (n > sizeof(stage) - slen) n = sizeof(stage) - slen;
-            memcpy(stage + slen, zero, n);
-            slen += n;
-        }
-        if (slen > kTotalBytes - sent) slen = kTotalBytes - sent;
+        esp_http_client_chunk_write_begin(client, slen);
         int w = esp_http_client_write(client, (const char*)stage, slen);
+        esp_http_client_chunk_write_end(client, false);
         if (w < 0) {
             ESP_LOGE(TAG, "stage write failed");
             break;
@@ -260,7 +276,8 @@ static void IdeaRecTask(void* arg) {
         sent += slen;
         slen = 0;
     }
-    s_state.store(2);   // 保存中(服务端落盘+组响应)
+    esp_http_client_chunk_write_end(client, true);
+    s_state.store(2);   // 保存中
 
     esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
@@ -274,22 +291,133 @@ static void IdeaRecTask(void* arg) {
     esp_http_client_cleanup(client);
     Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
     s_state.store(0);
-    s_running.store(false);
+    s_rec_alive.store(false);
     vTaskDelete(nullptr);
 }
 
-// ── 列表拉取任务(一次性) ──
+// ── 播放任务(流式下载 → codec 直写,radio 模式) ──
+static void IdeaPlayTask(void* arg) {
+    char* id = (char*)arg;   // heap 拷贝,任务负责释放
+    char url[128];
+    snprintf(url, sizeof(url), "%s/v1/voice/%s", kIdeaBase, id);
+
+    s_failed.store(true);
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.buffer_size = 2048;
+    cfg.timeout_ms = 10000;
+    cfg.cert_pem = kIdeaCACert;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == nullptr) {
+        free(id);
+        s_playing.store(false);
+        s_state.store(0);
+        vTaskDelete(nullptr);
+        return;
+    }
+    ApplyAuth(client);
+    esp_err_t oerr = esp_http_client_open(client, 0);
+    int status = esp_http_client_get_status_code(client);
+    if (oerr != ESP_OK || status != 200) {
+        ESP_LOGE(TAG, "play open failed: %s status=%d", esp_err_to_name(oerr), status);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        free(id);
+        s_playing.store(false);
+        s_state.store(0);
+        vTaskDelete(nullptr);
+        return;
+    }
+    esp_http_client_fetch_headers(client);
+
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    codec->EnableOutput(true);
+    static uint8_t buf[2048];
+    size_t skipped = 0;      // 跳过 WAV 头
+    bool failed = true;
+    while (!s_play_stop.load() && !s_stop.load()) {
+        int n = esp_http_client_read(client, (char*)buf, sizeof(buf));
+        if (n < 0) break;
+        if (n == 0) { failed = false; break; }   // EOF=正常结束
+        size_t off = 0;
+        if (skipped < 44) {
+            size_t skip = 44 - skipped;
+            if ((size_t)n <= skip) { skipped += n; continue; }
+            off = skip;
+            n -= (int)skip;
+            skipped = 44;
+        }
+        const int16_t* p = (const int16_t*)(buf + off);
+        size_t samples = n / 2;
+        // 分段喂 I2S(阻塞=节流),段间响应停止
+        while (samples > 0 && !s_play_stop.load() && !s_stop.load()) {
+            size_t take = samples < 512 ? samples : 512;
+            codec->OutputData(p, take);
+            Application::GetInstance().GetAudioService().NotifyExternalOutput();
+            p += take;
+            samples -= take;
+        }
+        failed = false;
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    free(id);
+    if (failed) s_failed.store(true);
+    s_playing.store(false);
+    s_state.store(0);
+    vTaskDelete(nullptr);
+}
+
+// ── 删除任务 ──
+static void IdeaDelTask(void* arg) {
+    char* id = (char*)arg;
+    char url[128];
+    snprintf(url, sizeof(url), "%s/v1/notes/%s", kIdeaBase, id);
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.method = HTTP_METHOD_DELETE;
+    cfg.timeout_ms = 8000;
+    cfg.buffer_size = 1024;
+    cfg.cert_pem = kIdeaCACert;
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (h) {
+        ApplyAuth(h);
+        if (esp_http_client_open(h, 0) == ESP_OK) {
+            esp_http_client_fetch_headers(h);
+            int st = esp_http_client_get_status_code(h);
+            ESP_LOGI(TAG, "delete %s -> %d", id, st);
+            {
+                std::lock_guard<std::mutex> lk(s_ui_mu);
+                snprintf(s_status, sizeof(s_status), st == 200 || st == 404
+                             ? "已删除" : "删除失败(%d)", st);
+            }
+            if (st == 200 || st == 404) s_need_fetch.store(true);
+        }
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+    }
+    free(id);
+    s_del_alive.store(false);
+    vTaskDelete(nullptr);
+}
+
+// ── 列表拉取任务 ──
 static void IdeaFetchTask(void* arg) {
     static char body[4096];
     s_fetching.store(true);
     if (!TokenReady()) {
-        std::lock_guard<std::mutex> lk(s_list_mu);
-        snprintf(s_list, sizeof(s_list), "未配置 token(idea_token.h)");
-        s_list_dirty = true;
-        s_count.store(-2);
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        snprintf(s_status, sizeof(s_status), "未配置 token");
+        s_count = -2;
         s_fetching.store(false);
         vTaskDelete(nullptr);
         return;
+    }
+    static bool tz_done = false;
+    if (!tz_done) {
+        setenv("TZ", "CST-8", 1);
+        tzset();
+        tz_done = true;
     }
     int len = 0;
     esp_http_client_config_t cfg = {};
@@ -304,46 +432,29 @@ static void IdeaFetchTask(void* arg) {
     } else {
         ApplyAuth(h);
         esp_err_t oerr = esp_http_client_open(h, 0);
-        ESP_LOGI(TAG, "fetch: open=%s", esp_err_to_name(oerr));
         if (oerr == ESP_OK) {
-            int hlen = esp_http_client_fetch_headers(h);
+            esp_http_client_fetch_headers(h);
             int status = esp_http_client_get_status_code(h);
-            ESP_LOGI(TAG, "fetch: hdr_len=%d status=%d", hlen, status);
             if (status == 200) {
                 len = esp_http_client_read(h, body, sizeof(body) - 1);
                 if (len < 0) len = 0;
             } else {
                 int code = -1, flags = 0;
                 esp_http_client_get_and_clear_last_tls_error(h, &code, &flags);
-                ESP_LOGE(TAG, "http err: code=0x%x flags=0x%x", code, flags);
+                ESP_LOGE(TAG, "fetch http err: status=%d code=0x%x", status, code);
             }
         } else {
             int code = -1, flags = 0;
             esp_http_client_get_and_clear_last_tls_error(h, &code, &flags);
-            ESP_LOGE(TAG, "connect fail: tls_code=0x%x flags=0x%x", code, flags);
+            ESP_LOGE(TAG, "fetch open fail: code=0x%x flags=0x%x", code, flags);
         }
         esp_http_client_close(h);
         esp_http_client_cleanup(h);
     }
     body[len > 0 ? len : 0] = '\0';
 
-    struct Entry {
-        uint32_t ts;
-        bool voice;
-        int dur;
-        const char* text;   // 指向 body 内(逗号截断后写 \0)
-    };
-    Entry ents[24];
-    int n = 0;
     int total = 0;
-    // 列表时间显示用本地时区(glm_service 同款惯例;系统钟=UTC)
-    static bool tz_done = false;
-    if (!tz_done) {
-        setenv("TZ", "CST-8", 1);
-        tzset();
-        tz_done = true;
-    }
-
+    int n = 0;
     cJSON* root = (len > 0) ? cJSON_Parse(body) : nullptr;
     if (root != nullptr) {
         const cJSON* notes = cJSON_GetObjectItem(root, "notes");
@@ -351,74 +462,38 @@ static void IdeaFetchTask(void* arg) {
             const cJSON* it = nullptr;
             cJSON_ArrayForEach(it, notes) {
                 total++;
-                if (n >= 24) continue;
+                if (n >= 9) continue;
+                const cJSON* kd = cJSON_GetObjectItem(it, "kind");
+                bool voice = cJSON_IsString(kd) && strcmp(kd->valuestring, "voice") == 0;
                 const cJSON* ct = cJSON_GetObjectItem(it, "ts");
                 if (!cJSON_IsNumber(ct)) continue;
-                bool voice = false;
-                int dur = 0;
-                const cJSON* kd = cJSON_GetObjectItem(it, "kind");
-                if (cJSON_IsString(kd) && strcmp(kd->valuestring, "voice") == 0) {
-                    voice = true;
-                    const cJSON* du = cJSON_GetObjectItem(it, "dur");
-                    dur = cJSON_IsNumber(du) ? du->valueint : 0;
-                }
-                const cJSON* tx = cJSON_GetObjectItem(it, "text");
-                // ts 单位不一致: voice=毫秒, text=秒 → 归一到秒
+                s_ents[n] = IdeaEnt{};
+                IdeaEnt& e = s_ents[n];
                 double tv = ct->valuedouble;
-                if (tv > 1e12) tv /= 1000.0;
-                ents[n].ts = (uint32_t)tv;
-                ents[n].voice = voice;
-                ents[n].dur = dur;
-                ents[n].text = cJSON_IsString(tx) ? tx->valuestring : "";
+                if (tv > 1e12) tv /= 1000.0;   // ts 单位不一致: voice=ms text=秒
+                e.ts = (uint32_t)tv;
+                e.voice = voice;
+                const cJSON* du = cJSON_GetObjectItem(it, "dur");
+                e.dur = cJSON_IsNumber(du) ? du->valueint : 0;
+                const cJSON* tx = cJSON_GetObjectItem(it, "text");
+                if (cJSON_IsString(tx)) snprintf(e.text, sizeof(e.text), "%.56s", tx->valuestring);
+                const cJSON* ii = cJSON_GetObjectItem(it, "id");
+                if (cJSON_IsString(ii)) snprintf(e.id, sizeof(e.id), "%s", ii->valuestring);
+                const cJSON* vc = cJSON_GetObjectItem(it, "vct");
+                e.playable = voice && cJSON_IsString(vc) &&
+                             strncmp(vc->valuestring, "audio/wav", 9) == 0;
                 n++;
             }
         }
         cJSON_Delete(root);
     }
-    // 时间倒序(插入排序,n ≤ 24)
-    for (int i = 1; i < n; i++) {
-        Entry e = ents[i];
-        int j = i - 1;
-        while (j >= 0 && ents[j].ts < e.ts) {
-            ents[j + 1] = ents[j];
-            j--;
-        }
-        ents[j + 1] = e;
-    }
-
-    char out[1200];
-    int off = 0;
-    for (int i = 0; i < n && i < 10; i++) {
-        struct tm tm_info;
-        time_t tt = (time_t)ents[i].ts;
-        localtime_r(&tt, &tm_info);
-        char tbuf[16];
-        snprintf(tbuf, sizeof(tbuf), "%02u-%02u %02u:%02u",
-                 (unsigned)(tm_info.tm_mon + 1), (unsigned)tm_info.tm_mday,
-                 (unsigned)tm_info.tm_hour, (unsigned)tm_info.tm_min);
-        if (ents[i].voice) {
-            off += snprintf(out + off, sizeof(out) - off, "%s [语音%ds]\n",
-                            tbuf, ents[i].dur);
-        } else {
-            char snippet[48];
-            snprintf(snippet, sizeof(snippet), "%.42s", ents[i].text);
-            // 截断回退到 UTF-8 边界(切半字符=乱码尾巴)
-            int bl = (int)strlen(snippet);
-            while (bl > 0 && ((unsigned char)snippet[bl] & 0xC0) == 0x80) bl--;
-            snippet[bl] = '\0';
-            off += snprintf(out + off, sizeof(out) - off, "%s %s\n",
-                            tbuf, snippet);
-        }
-        if (off >= (int)sizeof(out) - 64) break;
-    }
-    if (n == 0) snprintf(out, sizeof(out), len > 0 ? "暂无记录" : "拉取失败");
-
     {
-        std::lock_guard<std::mutex> lk(s_list_mu);
-        snprintf(s_list, sizeof(s_list), "%s", out);
-        s_list_dirty = true;
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        s_ent_n = n;
+        s_count = total;
+        s_status[0] = '\0';
+        if (n == 0 && len == 0) snprintf(s_status, sizeof(s_status), "拉取失败");
     }
-    s_count.store(total);
     s_fetching.store(false);
     ESP_LOGI(TAG, "list fetched: %d/%d entries, %d bytes", n, total, len);
     vTaskDelete(nullptr);
@@ -433,9 +508,6 @@ IdeaApp& IdeaApp::Get() {
 
 void IdeaApp::Create(lv_obj_t* parent) {
     if (root_ != nullptr) return;
-
-    s_last_status[0] = '\0';
-    s_last_list[0] = '\0';
 
     root_ = lv_obj_create(parent);
     if (root_ == nullptr) return;
@@ -452,22 +524,37 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_obj_set_style_text_font(status_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_hex(C_FG), 0);
     lv_label_set_text(status_label_, "想法");
-    lv_obj_align(status_label_, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_align(status_label_, LV_ALIGN_TOP_MID, 0, 8);
 
-    list_label_ = lv_label_create(root_);
-    if (list_label_ == nullptr) { fail(); return; }
-    lv_obj_set_size(list_label_, 216, 176);
-    lv_label_set_long_mode(list_label_, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_font(list_label_, &font_home_cn_16, 0);
-    lv_obj_set_style_text_color(list_label_, lv_color_hex(C_FG), 0);
-    lv_label_set_text(list_label_, "拉取中…");
-    lv_obj_align(list_label_, LV_ALIGN_TOP_LEFT, 12, 40);
+    // 记录列表边框容器
+    box_ = lv_obj_create(root_);
+    if (box_ == nullptr) { fail(); return; }
+    lv_obj_set_size(box_, 216, 204);
+    lv_obj_set_pos(box_, 12, 34);
+    lv_obj_set_style_bg_opa(box_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(box_, lv_color_hex(C_DIM), 0);
+    lv_obj_set_style_border_width(box_, 1, 0);
+    lv_obj_set_style_radius(box_, 6, 0);
+    lv_obj_set_style_pad_all(box_, 0, 0);
+    lv_obj_set_scrollbar_mode(box_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(box_, LV_OBJ_FLAG_SCROLLABLE);
+
+    for (int i = 0; i < kMaxRows; i++) {
+        rows_[i] = lv_label_create(box_);
+        if (rows_[i] == nullptr) { fail(); return; }
+        lv_obj_set_size(rows_[i], 208, 20);
+        lv_obj_set_pos(rows_[i], 4, 4 + i * 20);
+        lv_label_set_long_mode(rows_[i], LV_LABEL_LONG_CLIP);
+        lv_obj_set_style_text_font(rows_[i], &font_home_cn_16, 0);
+        lv_obj_set_style_text_color(rows_[i], lv_color_hex(C_DIM), 0);
+        lv_label_set_text(rows_[i], "");
+    }
 
     hint_label_ = lv_label_create(root_);
     if (hint_label_ == nullptr) { fail(); return; }
     lv_obj_set_style_text_font(hint_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(hint_label_, lv_color_hex(C_DIM), 0);
-    lv_label_set_text(hint_label_, "OK 录音10s · 上 刷新 · 长按退出");
+    lv_label_set_text(hint_label_, "上下选 · OK 播/录 · 长按下 删");
     lv_obj_align(hint_label_, LV_ALIGN_BOTTOM_MID, 0, -6);
 
     ui_timer_ = lv_timer_create([](lv_timer_t*) { IdeaApp::Get().RefreshUi(); }, 300, nullptr);
@@ -484,46 +571,55 @@ void IdeaApp::fail() {
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    status_label_ = list_label_ = hint_label_ = nullptr;
+    status_label_ = box_ = hint_label_ = nullptr;
+    for (int i = 0; i < kMaxRows; i++) rows_[i] = nullptr;
 }
 
 void IdeaApp::RefreshUi() {
     if (root_ == nullptr || status_label_ == nullptr) return;
+    static char s_last_status[96] = {0};
+    static char s_last_rows[kMaxRows][96];
+    static int s_last_sel = -1;
+    static bool s_inited = false;
+    if (!s_inited) {
+        memset(s_last_rows, 0, sizeof(s_last_rows));
+        s_last_sel = -1;
+        s_inited = true;
+    }
 
-    char status[96];
-    int cnt = s_count.load();
+    char status[112];
+    char extra[80];
+    int cnt;
     int st = s_state.load();
+    {
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        cnt = s_count;
+        snprintf(extra, sizeof(extra), "%s", s_status);
+    }
     if (st == 1) {
-        snprintf(status, sizeof(status), "录音中 %d/%ds", s_rec_sec.load(), kRecSec);
+        snprintf(status, sizeof(status), "录音中 %d/%ds", s_rec_sec.load(), s_rec_plan.load());
     } else if (st == 2) {
         snprintf(status, sizeof(status), "保存中…");
+    } else if (st == 3) {
+        snprintf(status, sizeof(status), "播放中… OK 停止");
+    } else if (extra[0] != '\0') {
+        snprintf(status, sizeof(status), "%s", extra);
     } else if (s_failed.load()) {
-        snprintf(status, sizeof(status), "上次上传失败 · OK 重录");
+        snprintf(status, sizeof(status), "上次操作失败 · OK 重试");
     } else if (cnt < 0) {
         snprintf(status, sizeof(status), "想法 · 拉取中");
     } else {
         snprintf(status, sizeof(status), "想法 %d 条", cnt);
     }
     if (s_need_fetch.exchange(false)) {
-        if (!s_fetching.load() && !s_running.load()) {
+        if (!s_fetching.load() && st != 1 && st != 2 && st != 3) {
             s_fetching.store(true);
             if (xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) != pdPASS) {
                 s_fetching.store(false);
-                s_need_fetch.store(true);   // 下个 tick 重试
+                s_need_fetch.store(true);
             }
         } else {
-            s_need_fetch.store(true);       // 任务/拉取进行中:下一 tick 再试
-        }
-    }
-
-    char listbuf[1200];
-    bool list_dirty = false;
-    {
-        std::lock_guard<std::mutex> lk(s_list_mu);
-        if (s_list_dirty) {
-            snprintf(listbuf, sizeof(listbuf), "%s", s_list);
-            s_list_dirty = false;
-            list_dirty = true;
+            s_need_fetch.store(true);
         }
     }
 
@@ -531,15 +627,61 @@ void IdeaApp::RefreshUi() {
         lv_label_set_text(status_label_, status);
         snprintf(s_last_status, sizeof(s_last_status), "%s", status);
     }
-    if (list_dirty && strcmp(listbuf, s_last_list) != 0) {
-        lv_label_set_text(list_label_, listbuf);
-        snprintf(s_last_list, sizeof(s_last_list), "%s", listbuf);
+
+    // 行渲染:行 0=录音入口,行 1..=条目(条目拷贝自 ui_mu)
+    int ent_n;
+    IdeaEnt ents[9];
+    {
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        ent_n = s_ent_n;
+        memcpy(ents, s_ents, sizeof(ents));
     }
+    if (sel_ > ent_n) sel_ = ent_n;   // 行 0..ent_n 合法
+
+    char line[96];
+    for (int i = 0; i < kMaxRows; i++) {
+        if (rows_[i] == nullptr) continue;
+        if (i == 0) {
+            snprintf(line, sizeof(line), "＋ 录音想法 %ds", s_rec_plan.load());
+        } else {
+            int e = i - 1;
+            if (e < ent_n) {
+                struct tm tm_info;
+                time_t tt = (time_t)ents[e].ts;
+                localtime_r(&tt, &tm_info);
+                char tbuf[16];
+                snprintf(tbuf, sizeof(tbuf), "%02u-%02u %02u:%02u",
+                         (unsigned)(tm_info.tm_mon + 1), (unsigned)tm_info.tm_mday,
+                         (unsigned)tm_info.tm_hour, (unsigned)tm_info.tm_min);
+                if (ents[e].voice) {
+                    snprintf(line, sizeof(line), "%s [语音%ds]%s",
+                             tbuf, ents[e].dur, ents[e].playable ? "" : "*");
+                } else {
+                    char snippet[40];
+                    snprintf(snippet, sizeof(snippet), "%.32s", ents[e].text);
+                    int bl = (int)strlen(snippet);
+                    while (bl > 0 && ((unsigned char)snippet[bl] & 0xC0) == 0x80) bl--;
+                    snippet[bl] = '\0';
+                    snprintf(line, sizeof(line), "%s %s", tbuf, snippet[0] ? snippet : "(空)");
+                }
+            } else {
+                line[0] = '\0';
+            }
+        }
+        if (strcmp(line, s_last_rows[i]) != 0) {
+            lv_label_set_text(rows_[i], line);
+            snprintf(s_last_rows[i], sizeof(s_last_rows[i]), "%s", line);
+        }
+        // 选中态颜色(仅选择变化时重上色,防每 tick 无效重绘)
+        if (sel_ != s_last_sel) {
+            lv_obj_set_style_text_color(rows_[i],
+                lv_color_hex(i == sel_ ? C_FG : C_DIM), 0);
+        }
+    }
+    if (sel_ != s_last_sel) s_last_sel = sel_;
 }
 
 void IdeaApp::StartSession() {
-    if (s_running.load()) return;
-    // 拆协议腾内存(同 hermes_app);拆解与环分配错峰由首次上传路径保证
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     Application::GetInstance().ResetProtocol();
     Application::GetInstance().GetAudioService().ReleaseRadioMemory();
@@ -548,10 +690,7 @@ void IdeaApp::StartSession() {
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
         s_ring = (free_now - kRingCap >= 10240) ? (uint8_t*)malloc(kRingCap) : nullptr;
     }
-    {
-        std::lock_guard<std::mutex> lk(s_ring_mu);
-        s_head = s_tail = 0;
-    }
+    RingClear();
     s_rec_stop.store(false);
     s_failed.store(false);
     s_rec_sec.store(0);
@@ -564,15 +703,16 @@ void IdeaApp::StartSession() {
 void IdeaApp::StopSession() {
     AudioService::SetInputTap(nullptr);
     Application::GetInstance().GetAudioService().ForceInputActive(false);
-    Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
     g_idea_recording.store(false);
+    s_play_stop.store(true);
+    Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
     s_stop.store(true);
     s_rec_stop.store(true);
     s_state.store(0);
     if (restore_timer_ != nullptr) return;
     restore_timer_ = lv_timer_create([](lv_timer_t* t) {
         IdeaApp& app = IdeaApp::Get();
-        if (s_running.load()) return;
+        if (s_rec_alive.load() || s_play_alive.load() || s_del_alive.load()) return;
         lv_timer_delete(t);
         app.restore_timer_ = nullptr;
         Application::GetInstance().GetAudioService().PrecreateDecoder();
@@ -592,8 +732,10 @@ void IdeaApp::Enter() {
         lvgl_port_unlock();
     }
     if (root_ == nullptr) return;
+    s_stop.store(false);
+    s_play_stop.store(false);
     StartSession();
-    s_need_fetch.store(true);   // 触发首次列表拉取(RefreshUi 起任务)
+    s_need_fetch.store(true);
 }
 
 void IdeaApp::Leave() {
@@ -617,56 +759,118 @@ void IdeaApp::Destroy() {
             lv_obj_delete(root_);
             root_ = nullptr;
         }
-        status_label_ = list_label_ = hint_label_ = nullptr;
+        status_label_ = box_ = hint_label_ = nullptr;
+        for (int i = 0; i < kMaxRows; i++) rows_[i] = nullptr;
         lvgl_port_unlock();
     }
 }
 
-void IdeaApp::Wake() {
-    // 预留:本 app 无黑屏断连流程(协议常拆),按键即用
-}
-
 void IdeaApp::HandleKey(int key) {
     if (!active_ || root_ == nullptr) return;
+    int st = s_state.load();
     switch (key) {
-        case 0:   // UP:刷新列表
-            s_need_fetch.store(true);
+        case 0:   // UP:上一行(行 0 已是顶)
+            if (st == 1 || st == 3) break;   // 录音/播放中不动选择
+            if (sel_ > 0) sel_--;
             break;
-        case 2:   // OK:开始录音 / 提前停止
-            if (s_state.load() != 0) {
-                s_rec_stop.store(true);   // 提前停止(补静音上传)
+        case 1:   // DOWN:下一行
+            if (st == 1 || st == 3) break;
+            {
+                std::lock_guard<std::mutex> lk(s_ui_mu);
+                if (sel_ < s_ent_n) sel_++;
+            }
+            break;
+        case 2:   // OK:播放中=停止;录音中=停止(上传);行 0=开始录音;语音行=播放
+            if (st == 3) {
+                s_play_stop.store(true);
                 break;
             }
-            if (s_ring == nullptr) {
-                // 上次失败无环:重建
-                StartSession();
-                if (s_ring == nullptr) break;
-            }
-            if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, nullptr) == pdPASS) {
-                s_running.store(true);
-                s_state.store(1);
-                s_rec_stop.store(false);
-                s_rec_sec.store(0);
-                {
-                    std::lock_guard<std::mutex> lk(s_ring_mu);
-                    s_head = s_tail = 0;
-                }
-                g_idea_recording.store(true);
-                Application::GetInstance().GetAudioService().ForceInputActive(true);
-                auto* codec = Board::GetInstance().GetAudioCodec();
-                s_saved_in_gain = codec->input_gain();
-                codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
-            } else {
-                ESP_LOGE(TAG, "rec task create failed");
-            }
-            break;
-        case 5:   // DOWN 长按:丢弃当前录音(停止且不补静音上传)
-            if (s_state.load() != 0) {
-                // 简化:与提前停止相同(补静音上传);丢弃路径需取消任务,
-                // v1 不做静音丢弃,统一上传
+            if (st == 1) {
                 s_rec_stop.store(true);
+                break;
+            }
+            if (st == 2) break;   // 保存中
+            if (sel_ == 0) {
+                if (s_ring == nullptr) {
+                    StartSession();
+                    if (s_ring == nullptr) break;
+                }
+                if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, nullptr) == pdPASS) {
+                    s_rec_alive.store(true);
+                    s_state.store(1);
+                    s_rec_stop.store(false);
+                    s_rec_sec.store(0);
+                    s_failed.store(false);
+                    RingClear();
+                    g_idea_recording.store(true);
+                    Application::GetInstance().GetAudioService().ForceInputActive(true);
+                    auto* codec = Board::GetInstance().GetAudioCodec();
+                    s_saved_in_gain = codec->input_gain();
+                    codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
+                } else {
+                    ESP_LOGE(TAG, "rec task create failed");
+                }
+            } else {
+                // 语音条目:流式播放(wav 可播;webm/mp4 提示不支持)
+                bool play_ok = false;
+                char idbuf[20];
+                {
+                    std::lock_guard<std::mutex> lk(s_ui_mu);
+                    if (sel_ - 1 < s_ent_n) {
+                        const IdeaEnt& e = s_ents[sel_ - 1];
+                        if (e.voice && e.playable) {
+                            snprintf(idbuf, sizeof(idbuf), "%s", e.id);
+                            play_ok = true;
+                        } else if (e.voice) {
+                            snprintf(s_status, sizeof(s_status), "该格式不支持播放");
+                        }
+                    }
+                }
+                if (play_ok && !s_play_alive.load()) {
+                    char* id = strdup(idbuf);
+                    s_play_stop.store(false);
+                    s_play_alive.store(true);
+                    s_state.store(3);
+                    if (xTaskCreate(IdeaPlayTask, "idea_play", 6144, id, 1, nullptr) != pdPASS) {
+                        free(id);
+                        s_play_alive.store(false);
+                        s_state.store(0);
+                    }
+                }
             }
             break;
+        case 5: { // DOWN 长按:行 0=轮换时长;条目行=删除
+            if (st == 1 || st == 2 || st == 3) break;
+            if (sel_ == 0) {
+                int cur = 0;
+                for (int i = 0; i < kDurN; i++)
+                    if (kDurOpts[i] == s_rec_plan.load()) cur = i;
+                s_rec_plan.store(kDurOpts[(cur + 1) % kDurN]);
+                break;
+            }
+            char idbuf[20];
+            bool del_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(s_ui_mu);
+                if (sel_ - 1 < s_ent_n) {
+                    snprintf(idbuf, sizeof(idbuf), "%s", s_ents[sel_ - 1].id);
+                    del_ok = true;
+                }
+            }
+            if (del_ok && !s_del_alive.load()) {
+                char* id = strdup(idbuf);
+                s_del_alive.store(true);
+                {
+                    std::lock_guard<std::mutex> lk(s_ui_mu);
+                    snprintf(s_status, sizeof(s_status), "删除中…");
+                }
+                if (xTaskCreate(IdeaDelTask, "idea_del", 6144, id, 1, nullptr) != pdPASS) {
+                    free(id);
+                    s_del_alive.store(false);
+                }
+            }
+            break;
+        }
         default:
             break;
     }

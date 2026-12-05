@@ -1,12 +1,13 @@
 #pragma once
 
-// idea_app —— 想法(菜单第 3 行,SwitchApp 17)。Pi 本地想法库(车机 car.html
-// 同源,hermes /api/idea/*,免 token):
-//   - 列表: GET /api/idea/all → 文字+语音条目,时间倒序前 10 条
-//   - 录音上传: OK=录 10s(16k mono PCM),边录边 chunked POST
-//     voice-upload?id&dur=10&mime=audio/wav&cat=idea&ts (IDF 原生 chunked,
-//     零大缓冲——C3 无 PSRAM,Tab5 的 1.9MB 攒盘方案不可用;提前停止补静音)
-// 会话期拆小智协议(ResetProtocol,同 hermes_app),退出重建。
+// idea_app —— 想法(菜单第 3 行,SwitchApp 17)。ECS noteserver
+// (oneapp.apisz.top,Oneapp 账户 leenzhou,Bearer token)。
+//   - 列表: GET /v1/notes (text+voice,时间倒序,边框列表可上下选择)
+//   - 录音: 第 0 行「＋ 录音」,OK=开始/停止,chunked 边录边传,时长可选
+//     (DOWN 短按在该行轮换 10/30/60/180/300s,最长 5 分钟,提前停补静音)
+//   - 播放: OK 在语音条目上=流式下载播放(wav 直解;webm/mp4 不支持)
+//   - 删除: DOWN 长按在条目上=DELETE /v1/notes/<id>
+//   - 会话期拆小智协议(ResetProtocol),退出重建(hermes 同款)
 
 #include "lvgl.h"
 
@@ -19,20 +20,24 @@ public:
     void Enter();
     void Leave();
     void Destroy();
-    // 0=UP(刷新) 1=DOWN(无) 2=OK(录音/停止) 5=DOWN长按(丢弃当前录音)
+    // 0=UP 1=DOWN(选择/录音行上改时长) 2=OK(进入/播放/停止) 5=DOWN长按(删除)
     void HandleKey(int key);
-    void Wake();   // 闲置黑屏后按键唤醒(重开协议拆解流程)
 
 private:
     IdeaApp() = default;
 
+    static const int kMaxRows = 10;   // 行 0=录音入口,行 1..9=条目
+
     bool active_ = false;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* status_label_ = nullptr;
-    lv_obj_t* list_label_ = nullptr;    // 条目列表(出生即 216×176,LONG_DOT)
+    lv_obj_t* box_ = nullptr;           // 记录列表边框容器
+    lv_obj_t* rows_[kMaxRows] = {};     // 每行一个标签
     lv_obj_t* hint_label_ = nullptr;
-    lv_timer_t* ui_timer_ = nullptr;    // 300ms 状态刷新
-    lv_timer_t* restore_timer_ = nullptr;  // 退出收尾:等任务退净→重建协议
+    lv_timer_t* ui_timer_ = nullptr;
+    lv_timer_t* restore_timer_ = nullptr;
+
+    int sel_ = 0;                       // 当前选中行
 
     void StartSession();
     void StopSession();
