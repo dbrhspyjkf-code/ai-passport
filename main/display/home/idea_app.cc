@@ -335,9 +335,23 @@ static void IdeaPlayTask(void* arg) {
     static uint8_t buf[2048];
     size_t skipped = 0;      // 跳过 WAV 头
     bool failed = true;
+    int eagain_streak = 0;
     while (!s_play_stop.load() && !s_stop.load()) {
         int n = esp_http_client_read(client, (char*)buf, sizeof(buf));
-        if (n < 0) break;
+        if (n < 0) {
+            // IDF6: 读超时=-ESP_ERR_HTTP_EAGAIN(边播边读的节流间隙可出现,
+            // 重试即可);其余(含对端关闭/EOF 映射)按失败记录
+            int code = -1, flags = 0;
+            esp_http_client_get_and_clear_last_tls_error(client, &code, &flags);
+            if (n == -ESP_ERR_HTTP_EAGAIN && eagain_streak++ < 50) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            ESP_LOGE(TAG, "play read failed at %uB n=%d code=0x%x flags=0x%x",
+                     (unsigned)skipped, n, code, flags);
+            break;
+        }
+        eagain_streak = 0;
         if (n == 0) { failed = false; break; }   // EOF=正常结束
         size_t off = 0;
         if (skipped < 44) {
@@ -831,7 +845,7 @@ void IdeaApp::HandleKey(int key) {
                     s_play_stop.store(false);
                     s_play_alive.store(true);
                     s_state.store(3);
-                    if (xTaskCreate(IdeaPlayTask, "idea_play", 6144, id, 1, nullptr) != pdPASS) {
+                    if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, id, 1, nullptr) != pdPASS) {
                         free(id);
                         s_play_alive.store(false);
                         s_state.store(0);
