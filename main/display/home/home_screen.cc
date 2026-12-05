@@ -18,12 +18,9 @@
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
 #include "agenda_service.h"
-#include "glm_service.h"
-#include "deepseek_service.h"
 #include "ipo_service.h"
 #include "lunar_calendar.h"
 #include "weather_service.h"
-#include "mail_app.h"
 #include "tools_app.h"
 #include "opi_app.h"
 #include "health_app.h"
@@ -38,7 +35,6 @@
 #include "games_app.h"
 #include "answer_app.h"
 #include "player_app.h"
-#include "timer_app.h"
 
 // ---------------- 个人信息配置 ----------------
 #define HOME_NAME "阿皮"
@@ -104,24 +100,6 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
     lv_obj_align(wifi_icon, LV_ALIGN_LEFT_MID, 0, 0);
 
     // 像素电池:外框 + 电量填充 + 百分比文字
-    // 未读邮件提示(顶部中央):闪烁邮件图标(与小智同款 Material Symbols)
-    mail_label_ = lv_label_create(top);
-    lv_obj_set_style_text_font(mail_label_, &font_material_symbols_20_4, 0);
-    lv_obj_set_style_text_color(mail_label_, lv_color_hex(0xFFC24B), 0);
-    lv_label_set_text(mail_label_, MATERIAL_SYMBOLS_MAIL);
-    lv_obj_align(mail_label_, LV_ALIGN_CENTER, 0, 0);
-    mail_blink_ = lv_timer_create([](lv_timer_t* t) {
-        auto* self = static_cast<HomeScreen*>(lv_timer_get_user_data(t));
-        // 显/隐交替(1 秒周期)
-        if (lv_obj_has_flag(self->mail_label_, LV_OBJ_FLAG_HIDDEN)) {
-            lv_obj_clear_flag(self->mail_label_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(self->mail_label_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }, 1000, this);
-    lv_timer_pause(mail_blink_);
-    lv_obj_add_flag(mail_label_, LV_OBJ_FLAG_HIDDEN);
-
     battery_text_ = lv_label_create(top);
     lv_obj_set_style_text_font(battery_text_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(battery_text_, lv_color_hex(C_FG), 0);
@@ -185,21 +163,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
         lv_timer_set_period(t, self->blink_closed_ ? 150 : 10000);
     }, 10000, this);
 
-    glm_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(glm_label_, &font_home_cn_16, 0);   // 全量字体:"智谱"不在 small 子集
-    lv_obj_set_style_text_color(glm_label_, lv_color_hex(C_FG), 0);
-    lv_label_set_text(glm_label_, "智谱 GLM …");
-    lv_obj_align(glm_label_, LV_ALIGN_TOP_LEFT, 8, 146);
-
-    // DS 标签保留对象但隐藏(格式改为 GLM 5H/7D/RT,不再显示 DS)
-    ds_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(ds_label_, &font_home_cn_16, 0);
-    lv_obj_set_style_text_color(ds_label_, lv_color_hex(C_FG), 0);
-    lv_label_set_text(ds_label_, "");
-    lv_obj_align(ds_label_, LV_ALIGN_TOP_MID, 53, 146);
-    lv_obj_add_flag(ds_label_, LV_OBJ_FLAG_HIDDEN);
-
-    // ---- GLM 下方:新股申购(与 GLM 同节奏 5 分钟;hermes /stocks/ipo) ----
+    // ---- 新股申购(5 分钟节奏;hermes /stocks/ipo) ----
     ipo_label_ = lv_label_create(root_);
     lv_obj_set_style_text_font(ipo_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(ipo_label_, lv_color_hex(C_FG), 0);
@@ -252,8 +216,8 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
     lv_obj_clear_flag(divider, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_align(divider, LV_ALIGN_BOTTOM_MID, 0, -31);   // 文字在横线与屏底间垂直居中
 
-    // 槽位:0 金融 1 邮件 2 播放文件夹 3 计时 4 娱乐文件夹 5 AI 新闻
-    // (答案之书 2026-10-25 移入娱乐文件夹,不再占启动栏)
+    // 槽位:0 想法 1 Hermes 2 播放文件夹 3 行情(金融) 4 娱乐文件夹 5 工具文件夹
+    // (邮件/计时 2026-12-05 移除;Hermes/想法 从工具夹提到启动栏)
     for (int i = 0; i < kLauncherCount; i++) {
         launcher_items_[i] = lv_obj_create(root_);
     }
@@ -268,9 +232,9 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
         lv_obj_clear_flag(launcher_items_[i], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_pos(launcher_items_[i], 4 + i * 40, 248);   // 6 格 32px,40px 间距居中
     }
-    {   // 金融:K 线蜡烛图(6 根,左下→右上上升,红绿混合)
+    {   // 行情(金融):K 线蜡烛图(6 根,左下→右上上升,红绿混合)
         auto px = [&](int x, int y, int w, int h, uint32_t color) {
-            lv_obj_t* b = lv_obj_create(launcher_items_[0]);
+            lv_obj_t* b = lv_obj_create(launcher_items_[3]);
             lv_obj_set_size(b, w, h);
             lv_obj_set_style_bg_color(b, lv_color_hex(color), 0);
             lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
@@ -300,12 +264,40 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
         }
     }
 
-    {   // Email 图标:邮件符号(与状态栏同款 Material Symbols,青色)
-        lv_obj_t* e = lv_label_create(launcher_items_[1]);
-        lv_obj_set_style_text_font(e, &font_material_symbols_20_4, 0);
-        lv_obj_set_style_text_color(e, lv_color_hex(0x8ae0f7), 0);
-        lv_label_set_text(e, MATERIAL_SYMBOLS_MAIL);
-        lv_obj_center(e);
+    {   // Hermes 图标:青绿圆脸+双眼+嘴(与工具夹行图标同款)
+        auto mk = [](lv_obj_t* parent, int w, int h, uint32_t color, int x, int y, int r) {
+            lv_obj_t* o = lv_obj_create(parent);
+            lv_obj_set_size(o, w, h);
+            lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+            lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(o, 0, 0);
+            lv_obj_set_style_radius(o, r, 0);
+            lv_obj_set_style_pad_all(o, 0, 0);
+            lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+            lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_pos(o, x, y);
+        };
+        mk(launcher_items_[1], 20, 20, 0x36CFC9, 6, 6, 10);    // 圆脸
+        mk(launcher_items_[1], 4, 4, 0x081120, 10, 11, 2);     // 左眼
+        mk(launcher_items_[1], 4, 4, 0x081120, 16, 11, 2);     // 右眼
+        mk(launcher_items_[1], 6, 2, 0x081120, 12, 17, 1);     // 嘴
+    }
+    {   // 想法图标:灯泡(黄圆+两道底座,与工具夹行图标同款)
+        auto mk = [](lv_obj_t* parent, int w, int h, uint32_t color, int x, int y, int r) {
+            lv_obj_t* o = lv_obj_create(parent);
+            lv_obj_set_size(o, w, h);
+            lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+            lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(o, 0, 0);
+            lv_obj_set_style_radius(o, r, 0);
+            lv_obj_set_style_pad_all(o, 0, 0);
+            lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+            lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_pos(o, x, y);
+        };
+        mk(launcher_items_[0], 15, 15, 0xF5C542, 8, 5, 7);     // 灯泡圆
+        mk(launcher_items_[0], 9, 2, 0x8a8a8a, 11, 21, 1);     // 底座上
+        mk(launcher_items_[0], 9, 2, 0x8a8a8a, 11, 24, 1);     // 底座下
     }
     {   // 娱乐文件夹图标:手柄(Material Symbols,橙;方块 L 形图标移入文件夹页)
         lv_obj_t* gp = lv_label_create(launcher_items_[4]);
@@ -320,14 +312,6 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
         lv_obj_set_style_text_color(note, lv_color_hex(C_FG), 0);
         lv_label_set_text(note, MATERIAL_SYMBOLS_MUSIC_NOTE);
         lv_obj_center(note);
-    }
-
-    {   // 计时器图标:"计"字
-        lv_obj_t* tm = lv_label_create(launcher_items_[3]);
-        lv_obj_set_style_text_font(tm, &font_home_cn_16, 0);
-        lv_obj_set_style_text_color(tm, lv_color_hex(C_FG), 0);
-        lv_label_set_text(tm, "计");
-        lv_obj_center(tm);
     }
 
     {   // 工具文件夹图标:"工"字(青)
@@ -350,7 +334,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
 }
 
 void HomeScreen::LauncherHighlight() {
-    static const char* kNames[kLauncherCount] = {"金融", "邮件", "播放", "计时", "娱乐", "工具"};
+    static const char* kNames[kLauncherCount] = {"想法", "Hermes", "播放", "行情", "娱乐", "工具"};
     for (int i = 0; i < kLauncherCount; i++) {
         if (launcher_items_[i] == nullptr) continue;
         lv_obj_set_style_border_color(launcher_items_[i],
@@ -364,9 +348,10 @@ void HomeScreen::LauncherHighlight() {
 }
 
 void HomeScreen::SwitchApp(int idx) {
-    // APP 索引:0=金融 1=邮件 2=答案之书 3=播放器(Sonos/HomePod) 4=计时,
-    // 5=娱乐文件夹,6=方块,7=Flappy,8=收音机,9=AI新闻(已移除),10=播放文件夹,
+    // APP 索引:0=金融(行情) 2=答案之书 3=播放器(Sonos/HomePod),
+    // 5=娱乐文件夹,6=方块,7=Flappy,8=收音机,10=播放文件夹,
     // 11=工具文件夹,12=OrangePi,13=健康,14=双色球,15=Hermes,17=想法
+    // (邮件 1/计时 4 2026-12-05 移除,索引作废不再复用)
     // (3/8 由播放文件夹进入;2/6/7 由娱乐文件夹进入;12/13/14/15 由工具文件夹进入;
     //  启动栏 6 格见 HandleLauncherKey 的 kSlotApp;current_app_ 记真实占用者)
     // 已退出(Leave 后 active_=false)的同一 APP 允许重新进入
@@ -374,10 +359,8 @@ void HomeScreen::SwitchApp(int idx) {
         bool alive = false;
         switch (idx) {
             case 0: alive = FinanceApp::Get().Active(); break;
-            case 1: alive = MailApp::Get().Active(); break;
             case 2: alive = AnswerApp::Get().Active(); break;
             case 3: alive = PlayerApp::Get().Active(); break;
-            case 4: alive = TimerApp::Get().Active(); break;
             case 5: alive = GamesApp::Get().Active(); break;
             case 6: alive = TetrisApp::Get().Active(); break;
             case 7: alive = FlappyApp::Get().Active(); break;
@@ -398,10 +381,8 @@ void HomeScreen::SwitchApp(int idx) {
         if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
             switch (current_app_) {
                 case 0: FinanceApp::Get().Destroy(); break;
-                case 1: MailApp::Get().Destroy(); break;
                 case 2: AnswerApp::Get().Destroy(); break;
                 case 3: PlayerApp::Get().Destroy(); break;
-                case 4: TimerApp::Get().Destroy(); break;
                 case 5: GamesApp::Get().Destroy(); break;
                 case 6: TetrisApp::Get().Destroy(); break;
                 case 7: FlappyApp::Get().Destroy(); break;
@@ -424,18 +405,12 @@ void HomeScreen::SwitchApp(int idx) {
     if (idx == 0) {
         FinanceApp::Get().Create(parent, home_font_);
         FinanceApp::Get().Enter();
-    } else if (idx == 1) {
-        MailApp::Get().Create(parent);
-        MailApp::Get().Enter();
     } else if (idx == 2) {
         AnswerApp::Get().Create(parent);
         AnswerApp::Get().Enter();
     } else if (idx == 3) {
         PlayerApp::Get().Create(parent);
         PlayerApp::Get().Enter();
-    } else if (idx == 4) {
-        TimerApp::Get().Create(parent);
-        TimerApp::Get().Enter();
     } else if (idx == 5) {
         GamesApp::Get().Create(parent);
         GamesApp::Get().Enter();
@@ -480,10 +455,8 @@ bool HomeScreen::ExitCurrentApp() {
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         switch (idx) {
             case 0: FinanceApp::Get().Destroy(); break;
-            case 1: MailApp::Get().Destroy(); break;
             case 2: AnswerApp::Get().Destroy(); break;
             case 3: PlayerApp::Get().Destroy(); break;
-            case 4: TimerApp::Get().Destroy(); break;
             case 5: GamesApp::Get().Destroy(); break;
             case 6: TetrisApp::Get().Destroy(); break;
             case 7: FlappyApp::Get().Destroy(); break;
@@ -520,7 +493,7 @@ bool HomeScreen::HandleLauncherKey(int key) {
             // 方块 6/Flappy 7/答案之书 2 由娱乐文件夹进入;
             // 新闻 9/OrangePi 12 由工具文件夹进入)
             {
-                static const int kSlotApp[kLauncherCount] = {0, 1, 10, 4, 5, 11};
+                static const int kSlotApp[kLauncherCount] = {17, 15, 10, 0, 5, 11};
                 SwitchApp(kSlotApp[launcher_sel_]);
             }
             return true;
@@ -536,20 +509,16 @@ void HomeScreen::RebuildTheme() {
             lv_timer_delete(blink_timer_);   // 定时器独立于对象树
             blink_timer_ = nullptr;
         }
-        if (mail_blink_ != nullptr) {
-            lv_timer_delete(mail_blink_);
-            mail_blink_ = nullptr;
-        }
         if (root_ != nullptr) {
             lv_obj_delete(root_);
             root_ = nullptr;
         }
         // 子指针已随 root 删除,全部置空防悬空
         clock_label_ = nullptr; date_label_ = nullptr; lunar_label_ = nullptr;
-        mail_label_ = nullptr; app_name_label_ = nullptr;
+        app_name_label_ = nullptr;
         for (int i = 0; i < kLauncherCount; i++) launcher_items_[i] = nullptr;
         battery_text_ = nullptr; battery_frame_ = nullptr; battery_fill_ = nullptr;
-        weather_line1_ = nullptr; glm_label_ = nullptr; ds_label_ = nullptr;
+        weather_line1_ = nullptr;
         ipo_label_ = nullptr; agenda_label_ = nullptr;
         avatar_img_ = nullptr;
         visible_ = false;
@@ -622,29 +591,7 @@ void HomeScreen::RefreshClock() {
         lv_label_set_text(weather_line1_, "天气获取中…");
     }
 
-    // GLM 用量: "GLM 5H 77%  7D 55% RT 01:41"(去掉 DS)
-    {
-        int p5 = GlmService::Get().RemainingPct();
-        int p7 = GlmService::Get().Pct7d();
-        char rt[8];
-        GlmService::FormatReset(rt, sizeof(rt));
-        ESP_LOGI("glmui", "RT: p5=%d p7=%d rt='%s' reset=%lld", p5, p7, rt,
-                 (long long)GlmService::Get().ResetMs());
-        if (p5 >= 0) {
-            if (p7 >= 0 && rt[0] != '\0') {
-                snprintf(buf, sizeof(buf), "GLM 5H %d%%  7D %d%% RT %s", p5, p7, rt);
-            } else if (p7 >= 0) {
-                snprintf(buf, sizeof(buf), "GLM 5H %d%%  7D %d%%", p5, p7);
-            } else {
-                snprintf(buf, sizeof(buf), "GLM %d%%", p5);
-            }
-            lv_label_set_text(glm_label_, buf);
-        } else {
-            lv_label_set_text(glm_label_, "GLM …");
-        }
-    }
-
-    // 新股申购(GLM 下方;无数据隐藏)
+    // 新股申购(无数据隐藏)
     {
         const char* ipo = IpoService::Get().Text();
         if (ipo != nullptr && ipo[0] != '\0') {
@@ -658,17 +605,6 @@ void HomeScreen::RefreshClock() {
     // 最近的提醒/行程
     std::string agenda = AgendaService::Get().Text();
     lv_label_set_text(agenda_label_, agenda.c_str());
-}
-
-void HomeScreen::SetMailUnread(int count) {
-    if (root_ == nullptr || mail_label_ == nullptr) return;
-    if (count > 0) {
-        lv_obj_clear_flag(mail_label_, LV_OBJ_FLAG_HIDDEN);
-        if (mail_blink_ != nullptr) lv_timer_resume(mail_blink_);   // 闪烁
-    } else {
-        if (mail_blink_ != nullptr) lv_timer_pause(mail_blink_);
-        lv_obj_add_flag(mail_label_, LV_OBJ_FLAG_HIDDEN);
-    }
 }
 
 void HomeScreen::RefreshBattery(int level, bool charging) {

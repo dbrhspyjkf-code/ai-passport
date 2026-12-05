@@ -17,11 +17,8 @@
 #include "freertos/task.h"
 
 #include "agenda_service.h"
-#include "deepseek_service.h"
 #include "finance_app.h"
-#include "glm_service.h"
 #include "home_screen.h"
-#include "mail_status.h"
 #include "opi_service.h"
 #include "ipo_service.h"
 #include "health_service.h"
@@ -33,29 +30,19 @@ static const char* TAG = "poller";
 // 各项配置(由 lvgl_display 创建主页时写入)
 static std::string s_weather_url;
 static int s_weather_interval = 10;
-static std::string s_glm_key;
-static int s_glm_interval = 5;
 static std::string s_agenda_url;
 static int s_agenda_interval = 5;
-static std::string s_mail_url;
-static int s_mail_interval = 2;
 static std::string s_opi_url;   // OrangePi 状态:无周期,仅 APP 打开/OK 的 force 拉取
 static std::string s_health_url;   // 健康:同 force 模式(iPhone 推送,数据低频)
 
 void PollerConfig(const std::string& weather_url, int weather_min,
-                  const char* glm_key, int glm_min,
                   const std::string& agenda_url, int agenda_min,
-                  const std::string& mail_url, int mail_min,
                   const std::string& opi_url,
                   const std::string& health_url) {
     s_weather_url = weather_url;
     s_weather_interval = weather_min;
-    s_glm_key = glm_key;
-    s_glm_interval = glm_min;
     s_agenda_url = agenda_url;
     s_agenda_interval = agenda_min;
-    s_mail_url = mail_url;
-    s_mail_interval = mail_min;
     s_opi_url = opi_url;
     s_health_url = health_url;
 }
@@ -114,7 +101,7 @@ void Poller::WatchdogLoop() {
 void Poller::Loop() {
     const uint32_t my_gen = generation_.load();   // Stop 后若被快速 Start,老任务凭此严格退出
     auto now_min = []() { return (uint32_t)(esp_timer_get_time() / 1000000ULL / 60); };
-    uint32_t last_weather = 0, last_glm = 0, last_round = 0, s_last_mail = 0;
+    uint32_t last_weather = 0, last_opi = 0, last_round = 0;
     bool first_round = true;
 
     // 等 Wi-Fi 获得 IP(否则首个 HTTP 在无网络时发起会永久阻塞——
@@ -169,9 +156,6 @@ void Poller::Loop() {
         }
         uint32_t now = now_min();
         Beat();
-        // 邮件 APP 的 OK 手动刷新:置位后本循环在 500ms 内跳出等待,
-        // 下一轮邮件段立即执行一次真实拉取。
-        const bool force_mail = MailStatus::Get().ConsumeForce();
         ESP_LOGI(TAG, "round start (t=%us, refresh=%d)", (unsigned)(esp_timer_get_time() / 1000000ULL),
                  (int)refresh_now_.load());
         // 2026-11-02: 各服务间加 200ms 间隔 + 低内存防护栏
@@ -185,7 +169,7 @@ void Poller::Loop() {
         last_round = now;
         vTaskDelay(pdMS_TO_TICKS(200));   // 让堆呼吸
 
-        bool weather_ok = true, glm_ok = true, ds_ok = true;
+        bool weather_ok = true;
         bool due = first_round || (now - last_weather >= (uint32_t)s_weather_interval);
         if (due && heap_guard()) {
             Beat();
@@ -193,70 +177,17 @@ void Poller::Loop() {
             last_weather = weather_ok ? now_min() : last_weather;
             vTaskDelay(pdMS_TO_TICKS(200));
         }
-        due = first_round || (now - last_glm >= (uint32_t)s_glm_interval);
+        // OrangePi 状态 + 新股申购:5 分钟节奏(GLM 摘除后独立计时)
+        due = first_round || (now - last_opi >= 5);
         if (due && heap_guard()) {
             Beat();
-            glm_ok = GlmService::Get().Poll();
-            last_glm = glm_ok ? now_min() : last_glm;
+            OpiService::Get().Poll();
+            last_opi = now_min();
             vTaskDelay(pdMS_TO_TICKS(200));
-            // DeepSeek 余额:与 GLM 同节奏(同服务器,5 分钟)
-            Beat();
-            ds_ok = DeepseekService::Get().Poll();
-            vTaskDelay(pdMS_TO_TICKS(200));
-            // OrangePi 状态 + 新股申购:主页行与 GLM 同节奏
-            if (heap_guard()) {
-                Beat();
-                OpiService::Get().Poll();
-                vTaskDelay(pdMS_TO_TICKS(200));
-            }
             if (heap_guard()) {
                 Beat();
                 IpoService::Get().Poll();
                 vTaskDelay(pdMS_TO_TICKS(200));
-            }
-        }
-        // 邮件未读:独立 2 分钟节奏(独立服务 8768);手动刷新时立即执行
-        if (force_mail || now - s_last_mail >= 2) {
-            Beat();
-            MailStatus::Get().Poll();
-            s_last_mail = now_min();
-            HomeScreen::Get().SetMailUnread(MailStatus::Get().Unread());
-            // 新邮件提醒:通知条(发件人/主题) + 提示音
-            char mfrom[64], msubj[128];
-            if (MailStatus::Get().TakeNewMail(mfrom, sizeof(mfrom), msubj, sizeof(msubj))) {
-                auto* display = Board::GetInstance().GetDisplay();
-                if (display != nullptr) {
-                    // 发件人取名字部分(< 前)
-                    char* lt = strchr(mfrom, '<');
-                    if (lt != nullptr) *lt = '\0';
-                    // 去尾部空格
-                    int fl = strlen(mfrom);
-                    while (fl > 0 && mfrom[fl-1] == ' ') mfrom[--fl] = 0;
-                    static char notify_buf[128];
-                    snprintf(notify_buf, sizeof(notify_buf), "新邮件 %s: %.40s",
-                             mfrom[0] ? mfrom : "未知", msubj);
-                    display->ShowNotification(notify_buf);
-                }
-                // 提示音:esp_timer 300ms 后由 main 任务直播。不再建
-                // 独立任务(8KB 栈在碎片化后会静默建失败,且任务模式是
-                // 已淘汰的老路径);延时错开通知条字形渲染与 codec
-                // 重初始化的并发 cache 停顿(见 tetris 结束音教训)。
-                static esp_timer_handle_t s_mail_snd = nullptr;
-                if (s_mail_snd == nullptr) {
-                    const esp_timer_create_args_t targs = {
-                        .callback = [](void*) {
-                            Application::GetInstance().Schedule([]() {
-                                Application::GetInstance().GetAudioService().PlaySound(
-                                    Lang::Sounds::OGG_POPUP);
-                            });
-                        },
-                        .name = "mail_snd"};
-                    esp_timer_create(&targs, &s_mail_snd);
-                }
-                if (s_mail_snd != nullptr) {
-                    esp_timer_stop(s_mail_snd);   // 防重入:连续新邮件只响一声
-                    esp_timer_start_once(s_mail_snd, 300000);
-                }
             }
         }
         // OrangePi 状态:仅按需(APP 打开/OK 刷新),无后台周期
@@ -277,12 +208,11 @@ void Poller::Loop() {
         last_weather = last_weather;  // no-op,保持变量活跃
 
         // 全部成功等 5 分钟;有失败 30 秒后重试失败项
-        bool round_ok = agenda_ok && weather_ok && glm_ok && ds_ok;
+        bool round_ok = agenda_ok && weather_ok;
         int wait_seconds = round_ok ? 300 : 30;
         for (int i = 0; i < wait_seconds * 2; i++) {
             if (!running_.load() || generation_.load() != my_gen) break;   // Stop 快速退出
             if (refresh_now_.exchange(false)) break;
-            if (MailStatus::Get().ForcePending()) break;   // 邮件手动刷新快速响应
             if (OpiService::Get().ForcePending()) break;   // OrangePi 手动刷新快速响应
             if (HealthService::Get().ForcePending()) break;
             if (LotteryService::Get().ForcePending()) break;
@@ -298,9 +228,7 @@ void Poller::Start() {
     if (running_.load()) return;
     // 把配置传导给各服务实例(否则其 URL/key 为空,请求全部无效)
     WeatherService::Get().Start(s_weather_url, s_weather_interval);
-    GlmService::Get().Start(s_glm_key.c_str(), s_glm_interval);
     AgendaService::Get().Start(s_agenda_url, s_agenda_interval);
-    MailStatus::Get().Start(s_mail_url, s_mail_interval);
     OpiService::Get().Start(s_opi_url);
     IpoService::Get().Start(s_opi_url);   // 同 hermes 基址
     HealthService::Get().Start(s_health_url);

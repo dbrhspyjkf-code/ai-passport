@@ -18,9 +18,7 @@
 #include "home/radio_app.h"
 #include "home/sonos_app.h"
 #include "home/pod_app.h"
-#include "home/timer_app.h"
 #include "home/agenda_service.h"
-#include "home/glm_service.h"
 #include "home/poller.h"
 #include "home/hermes_app.h"
 #include "home/idea_app.h"
@@ -255,8 +253,8 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         // 时的 Start() 会因任务已运行而跳过,合法 URL 永远进不去。
         static bool s_poller_configured = false;
         if (!s_poller_configured) {
-            PollerConfig(WEATHER_API_URL, 10, GLM_API_KEY, 5,
-                         HOME_AGENDA_BASE_URL, 5, HOME_MAIL_BASE_URL, 2,
+            PollerConfig(WEATHER_API_URL, 10,
+                         HOME_AGENDA_BASE_URL, 5,
                          HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
             s_poller_configured = true;
         }
@@ -268,8 +266,7 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         // Hermes/想法:会话内已拆小智协议,后台 poller 再抢堆/TLS 会挤占
         // 录音上传与流式播放——同播放器处理,整停
         bool voice_app_on = HermesApp::Get().Active() || IdeaApp::Get().Active();
-        bool quiet_app_on = TetrisApp::Get().Active() || TimerApp::Get().Active() ||
-                            AnswerApp::Get().Active();
+        bool quiet_app_on = TetrisApp::Get().Active() || AnswerApp::Get().Active();
         auto& poller = Poller::Get();
         if (!now_idle || player_on || radio_on || voice_app_on) {
             poller.Stop();
@@ -313,7 +310,7 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
                                      static_cast<LvglTheme*>(current_theme_)->text_font()->font());
                 // 其余 6 个 APP 懒创建(首次进入时),减少常驻 LVGL 内存
                 // 主页就绪后启动统一轮询(天气/GLM 用量/行程提醒/金融三 tab)
-                PollerConfig(WEATHER_API_URL, 10, GLM_API_KEY, 5, HOME_AGENDA_BASE_URL, 5, HOME_MAIL_BASE_URL, 2,
+                PollerConfig(WEATHER_API_URL, 10, HOME_AGENDA_BASE_URL, 5,
                              HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
                 Poller::Get().Start();
             }

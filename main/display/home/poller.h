@@ -36,8 +36,6 @@ private:
 
 // 一次性写入各数据源的配置(在 Poller::Start 之前调用)。
 void PollerConfig(const std::string& weather_url, int weather_interval_min,
-                  const char* glm_key, int glm_interval_min,
-                  const std::string& agenda_base_url, int agenda_interval_min,
-                  const std::string& mail_base_url, int mail_interval_min,
-                  const std::string& opi_base_url,
-                  const std::string& health_base_url);
+                  const std::string& agenda_url, int agenda_min,
+                  const std::string& opi_url,
+                  const std::string& health_url);

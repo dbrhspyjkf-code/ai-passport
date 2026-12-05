@@ -16,14 +16,8 @@
 // 天气:hermes 局域网 /weather 端点(服务端已配城市,毫秒级响应)
 #define WEATHER_API_URL "http://192.168.1.200:8766/weather"
 
-// 智谱 GLM Coding Plan 的 API Key(用量显示用;私有信息,仅本地编译)
-#define GLM_API_KEY "b6194f413f744a45aef6fe8f42514610.Eiw14xe5cnScOZG4"
-
 // hermes 局域网服务(下一条行程/提醒 /agenda;改 IP 同步改这里)
 #define HOME_AGENDA_BASE_URL "http://192.168.1.200:8766"
-
-// hermes 主服务 /mail/status(聚合 8768,与 GLM 同源已验证)
-#define HOME_MAIL_BASE_URL "http://192.168.1.200:8766"
 
 // hermes 主服务 /news/ai(AI 新闻 APP;源头=Pi cron 午报文件缓冲)
 #define HOME_NEWS_BASE_URL "http://192.168.1.200:8766"
@@ -38,7 +32,6 @@
 
 #include "lvgl.h"
 
-class GlmService;
 class WeatherService;
 
 class HomeScreen {
@@ -57,7 +50,6 @@ public:
     // 每分钟/状态变化时刷新时钟与电量(持锁调用)。
     void RefreshClock();
     void RefreshBattery(int level, bool charging);
-    void SetMailUnread(int count);
 
     // Launcher:主页底部 APP 栏。返回 true 表示已消费该键。
     // key: 0=UP 1=DOWN 2=OK_CLICK 3=OK_LONG
@@ -83,8 +75,6 @@ private:
     lv_obj_t* clock_label_ = nullptr;
     lv_obj_t* date_label_ = nullptr;
     lv_obj_t* lunar_label_ = nullptr;     // 农历日期(表驱动)
-    lv_obj_t* mail_label_ = nullptr;
-    lv_timer_t* mail_blink_ = nullptr;       // 未读邮件信封图标(有未读才显示)
     lv_obj_t* app_name_label_ = nullptr;   // 横线下方:选中 APP 名
     static const int kLauncherCount = 6;   // 金融/Email/播放文件夹/计时/娱乐文件夹/工具文件夹
     lv_obj_t* launcher_items_[kLauncherCount] = {};
@@ -93,9 +83,7 @@ private:
     lv_obj_t* battery_frame_ = nullptr;   // 像素电池外框
     lv_obj_t* battery_fill_ = nullptr;    // 电量填充(宽度按百分比)
     lv_obj_t* weather_line1_ = nullptr;   // 温度 + 天气 + 湿度
-    lv_obj_t* glm_label_ = nullptr;       // GLM 5h 窗口剩余百分比
-    lv_obj_t* ds_label_ = nullptr;        // DeepSeek 余额(GLM 右侧,"DS 49.93元")
-    lv_obj_t* ipo_label_ = nullptr;       // 新股申购(GLM 下方)
+    lv_obj_t* ipo_label_ = nullptr;       // 新股申购
     lv_obj_t* agenda_label_ = nullptr;    // 最近的提醒/行程文本
     bool visible_ = false;
 };

@@ -15,8 +15,6 @@
 #include "display/home/media_app.h"
 #include "display/home/answer_app.h"
 #include "display/home/player_app.h"
-#include "display/home/timer_app.h"
-#include "display/home/mail_app.h"
 #include "display/home/tools_app.h"
 #include "display/home/opi_app.h"
 #include "display/home/health_app.h"
@@ -217,14 +215,6 @@ private:
                     }
                     return;
                 }
-                auto& mailU = MailApp::Get();
-                if (mailU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mailU.HandleKey(0);   // 上一封
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
                 auto& toolsU = ToolsApp::Get();
                 if (toolsU.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -256,14 +246,6 @@ private:
                 if (hermesU.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                         hermesU.HandleKey(0);   // Hermes:音量+
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& timerU = TimerApp::Get();
-                if (timerU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        timerU.HandleKey(0);   // 上一个预设
                         lvgl_port_unlock();
                     }
                     return;
@@ -377,14 +359,6 @@ private:
                     }
                     return;
                 }
-                auto& mailD = MailApp::Get();
-                if (mailD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mailD.HandleKey(1);   // 下一封
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
                 auto& toolsD = ToolsApp::Get();
                 if (toolsD.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -416,14 +390,6 @@ private:
                 if (hermesD.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                         hermesD.HandleKey(1);   // Hermes:音量-
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& timerD = TimerApp::Get();
-                if (timerD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        timerD.HandleKey(1);   // 下一个预设
                         lvgl_port_unlock();
                     }
                     return;
@@ -573,14 +539,6 @@ private:
                     }
                     return;
                 }
-                auto& mailOK = MailApp::Get();
-                if (mailOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mailOK.HandleKey(2);   // 刷新
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
                 auto& toolsOK = ToolsApp::Get();
                 if (toolsOK.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -624,14 +582,6 @@ private:
                 if (hermesOK.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                         hermesOK.HandleKey(2);   // Hermes:说话/发送
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& timerOK = TimerApp::Get();
-                if (timerOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        timerOK.HandleKey(2);   // 开始/暂停/继续
                         lvgl_port_unlock();
                     }
                     return;
