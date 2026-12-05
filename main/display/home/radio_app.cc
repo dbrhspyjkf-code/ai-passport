@@ -65,11 +65,11 @@ static StationDyn s_st[kRadioMaxStations] = {
     {"NPR News",        "npr",   0},
     {"CNN 新闻",        "cnn",   0},
     {"MSNBC 新闻",      "msnbc", 0},
+    {"CGTN 环球资讯", "n1fa8ca", 0},
     {"深圳交通广播",    "szjt",  1062},
     {"深圳飞扬971",     "szfy",  971},
     {"深圳生活广播",    "szsh",  942},
     {"羊城交通广播",    "gdyz",  1052},
-    {"CGTN 环球资讯", "n1fa8ca", 0},
 };
 static int s_st_n = kRadioBuiltInStations;
 static const char* kRelayBase = "http://192.168.1.200:8769";
