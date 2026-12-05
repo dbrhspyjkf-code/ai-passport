@@ -531,7 +531,9 @@ static void IdeaPlayTask(void* arg) {
     s_play_bytes.store(0);
     s_play_total.store(pa->dur_s > 0 ? (uint32_t)pa->dur_s * kSampleRate * 2 : 0);
 
-    s_failed.store(true);
+    // 播放开始即清失败标志:状态行已无"播放中"分支,入口置 true 会立即
+    // 显示"上次操作失败"(v2 遗留;真正失败由 PlayFinish 按结果置位)
+    s_failed.store(false);
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.buffer_size = 2048;
