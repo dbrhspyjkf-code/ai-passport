@@ -39,11 +39,11 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     if (title_label_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
     lv_obj_set_style_text_font(title_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(title_label_, lv_color_hex(C_FG), 0);
-    lv_label_set_text(title_label_, "选择助手");
+    lv_label_set_text(title_label_, "语音助手");
     lv_obj_align(title_label_, LV_ALIGN_TOP_MID, 0, 14);
 
     // 两行模式行(与全功能版工具夹同款样式:图标左+名称,52px 高)
-    static const char* kNames[kModeCount] = {"Hermes 对讲", "小智对话"};
+    static const char* kNames[kModeCount] = {"Hermes", "小智"};
     for (int i = 0; i < kModeCount; i++) {
         lv_obj_t* row = lv_obj_create(root_);
         if (row == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
