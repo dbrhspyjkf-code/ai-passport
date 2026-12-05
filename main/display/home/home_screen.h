@@ -32,7 +32,7 @@ public:
 
     // 菜单键:0=UP 1=DOWN 2=OK_CLICK 3=OK_LONG。返回 true 表示已消费。
     bool HandleLauncherKey(int key);
-    void SwitchApp(int idx);   // 15=Hermes;16=小智对话(伪索引,见 .cc)
+    void SwitchApp(int idx);   // 15=Hermes;16=小智对话(伪索引);17=想法
     bool ExitCurrentApp();     // 退出即销毁当前 APP(Hermes),无 APP 则 false
     int current_app_index() const { return current_app_; }
     int last_exited_app() const { return last_exited_app_; }
@@ -46,7 +46,7 @@ private:
     const lv_font_t* home_font_ = nullptr;
     HomeScreen() = default;
 
-    static const int kModeCount = 2;
+    static const int kModeCount = 3;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* title_label_ = nullptr;
     lv_obj_t* wifi_icon_ = nullptr;   // WiFi 扇形图标(左)

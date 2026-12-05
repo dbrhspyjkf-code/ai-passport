@@ -8,6 +8,7 @@
 #include "cw2017_battery_monitor.h"
 #include "display/home/home_screen.h"
 #include "display/home/hermes_app.h"
+#include "display/home/idea_app.h"
 #include "display/home/theme.h"
 #include "display/idle_dim.h"
 #include "esp_lvgl_port.h"
@@ -153,6 +154,13 @@ private:
                     }
                     return;
                 }
+                if (IdeaApp::Get().Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        IdeaApp::Get().HandleKey(0);   // 想法:刷新列表
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
                     ChangeVolume(10);   // 小智对话中
                     return;
@@ -188,6 +196,13 @@ private:
                     }
                     return;
                 }
+                if (IdeaApp::Get().Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        IdeaApp::Get().HandleKey(1);   // 想法:无功能,消费
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
                     ChangeVolume(-10);   // 小智对话中
                     return;
@@ -201,6 +216,13 @@ private:
         // DOWN 长按: Hermes=取消当前对话;主页=静音
         down->OnLongPress([this]() {
             Application::GetInstance().Schedule([this]() {
+                if (IdeaApp::Get().Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        IdeaApp::Get().HandleKey(5);   // 想法:停止录音
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 auto& hermes = HermesApp::Get();
                 if (hermes.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -222,6 +244,13 @@ private:
                 if (g_ok_longpress_us != 0 &&
                     esp_timer_get_time() - g_ok_longpress_us < 3000000LL) {
                     return;   // 长按后 3s 内的 click 忽略(ADC 抖动防双触发)
+                }
+                if (IdeaApp::Get().Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        IdeaApp::Get().HandleKey(2);   // 想法:录音/停止
+                        lvgl_port_unlock();
+                    }
+                    return;
                 }
                 auto& hermes = HermesApp::Get();
                 if (hermes.Active()) {

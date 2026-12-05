@@ -2,6 +2,7 @@
 
 #include "home_screen.h"
 #include "hermes_app.h"
+#include "idea_app.h"
 #include "theme.h"
 #include "application.h"
 
@@ -56,7 +57,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     lv_obj_align(battery_label_, LV_ALIGN_TOP_RIGHT, -10, 12);
 
     // 两行模式行(与全功能版工具夹同款样式:图标左+名称,52px 高)
-    static const char* kNames[kModeCount] = {"Hermes", "小智"};
+    static const char* kNames[kModeCount] = {"Hermes", "小智", "想法"};
     for (int i = 0; i < kModeCount; i++) {
         lv_obj_t* row = lv_obj_create(root_);
         if (row == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
@@ -135,6 +136,20 @@ bool HomeScreen::HandleLauncherKey(int key) {
 }
 
 void HomeScreen::SwitchApp(int idx) {
+    if (idx == 17) {
+        if (idx == current_app_ && IdeaApp::Get().Active()) return;
+        if (current_app_ >= 0) {
+            if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+                if (current_app_ == 15) HermesApp::Get().Destroy();
+                lvgl_port_unlock();
+            }
+        }
+        current_app_ = idx;
+        Hide();
+        IdeaApp::Get().Create(lv_screen_active());
+        IdeaApp::Get().Enter();
+        return;
+    }
     if (idx == 16) {
         // 小智对话:非 overlay APP——确保协议就绪后直接进对话。
         // Reinit 内部 Schedule 若 protocol_ 为空则初始化;随后同队列
@@ -147,6 +162,7 @@ void HomeScreen::SwitchApp(int idx) {
     if (current_app_ >= 0) {
         if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
             if (current_app_ == 15) HermesApp::Get().Destroy();
+            if (current_app_ == 17) IdeaApp::Get().Destroy();
             lvgl_port_unlock();
         }
     }
@@ -174,6 +190,7 @@ bool HomeScreen::ExitCurrentApp() {
     int idx = current_app_;
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         if (idx == 15) HermesApp::Get().Destroy();
+        if (idx == 17) IdeaApp::Get().Destroy();
         lvgl_port_unlock();
     }
     last_exited_app_ = idx;

@@ -33,6 +33,7 @@ set(SOURCES "audio/audio_codec.cc"
             "display/home/home_screen.cc"
             "display/idle_dim.cc"
             "display/home/hermes_app.cc"
+            "display/home/idea_app.cc"
             # "display/home/sonos_app.cc" (merged into player_app)
             # "display/home/pod_app.cc" (merged into player_app)
             "display/home/font_pixel_clock.c"
