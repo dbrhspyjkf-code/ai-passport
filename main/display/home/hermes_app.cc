@@ -298,13 +298,19 @@ static void HandleText(const char* data, size_t len) {
         SetNote(reason ? reason : "设备已解除配对", 5);
     } else if (strcmp(type, "transcript") == 0) {
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
-        if (text != nullptr) SetUserText(text);
+        if (text != nullptr) {
+            SetUserText(text);
+            ESP_LOGI(TAG, "stt: %s", text);
+        }
     } else if (strcmp(type, "reply.delta") == 0) {
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
         if (text != nullptr) AppendReplyText(text);
     } else if (strcmp(type, "reply") == 0) {
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
-        if (text != nullptr) SetReplyText(text);
+        if (text != nullptr) {
+            SetReplyText(text);
+            ESP_LOGI(TAG, "reply: %.80s", text);
+        }
     } else if (strcmp(type, "notice") == 0) {
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
         SetNote(text ? text : "", 6);
@@ -320,6 +326,14 @@ static void HandleText(const char* data, size_t len) {
     } else if (strcmp(type, "audio.start") == 0) {
         const cJSON* rate = cJSON_GetObjectItem(root, "rate");
         const cJSON* stream = cJSON_GetObjectItem(root, "stream");
+        // 录音期丢弃迟到的 TTS(上一轮回答的尾段):C3 无 AEC,喇叭外放
+        // 会灌进麦克风污染 STT(2026-12-05 实锤:tts stream=4 在 uid=4
+        // 录音中到达)。说完后到的新回答正常播。
+        if (s_mic_open.load()) {
+            ESP_LOGI(TAG, "tts stream=%d dropped (recording)", stream ? stream->valueint : -1);
+            cJSON_Delete(root);
+            return;
+        }
         // hello 只声明 16k pcm16,服务端按此转码下发
         if (cJSON_IsNumber(rate) && rate->valueint == 16000 && cJSON_IsNumber(stream)) {
             {

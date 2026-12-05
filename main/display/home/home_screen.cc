@@ -57,6 +57,10 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
 }
 
 void HomeScreen::Show() {
+    // APP 前台时主页绝不出头:UpdateStatusBar 每秒都会调 Show(),
+    // 无条件 move_foreground 会把 Hermes 盖死(录音/文字全"失明",
+    // 2026-12-05 实锤:全功能版旧实现有 current_app_ 守卫,stub 漏了)。
+    if (current_app_ >= 0) return;
     if (root_ == nullptr) return;
     lv_obj_clear_flag(root_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(root_);
@@ -89,6 +93,7 @@ void HomeScreen::SwitchApp(int idx) {
         }
     }
     current_app_ = idx;
+    Hide();   // 主页让位(Show() 有 current_app_ 守卫,双保险)
     HermesApp::Get().Create(lv_screen_active());
     HermesApp::Get().Enter();
 }
