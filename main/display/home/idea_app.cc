@@ -50,9 +50,9 @@ LV_FONT_DECLARE(font_home_cn_16);
 
 static constexpr const char* kIdeaBase = "https://oneapp.apisz.top";
 static constexpr int kSampleRate = 16000;
-static constexpr int kRecMaxSec = 300;               // 录音上限 5 分钟
+static constexpr int kRecMaxSec = 120;               // 录音上限 2 分钟(中转 4MB 限制)
 static constexpr size_t kRingCap = 8192;             // 2 的幂;256ms
-static constexpr int kDurOpts[] = {10, 30, 60, 180, 300};
+static constexpr int kDurOpts[] = {10, 30, 60, 120};
 static constexpr int kDurN = 5;
 
 // ── 会话状态 ──
@@ -145,36 +145,18 @@ static void RingClear() {
     s_head = s_tail = 0;
 }
 
-// WAV 头(44B;尺寸按计划时长预写,提前停补静音,播放器容错截断)
-static void BuildWavHeader(uint8_t* h, int plan_sec) {
-    uint32_t databytes = (uint32_t)kSampleRate * plan_sec * 2;
-    memcpy(h, "RIFF", 4);
-    uint32_t riff = 36 + databytes;
-    memcpy(h + 4, &riff, 4);
-    memcpy(h + 8, "WAVEfmt ", 8);
-    uint32_t fmt = 16;
-    memcpy(h + 16, &fmt, 4);
-    uint16_t pcm = 1, ch = 1;
-    memcpy(h + 20, &pcm, 2);
-    memcpy(h + 22, &ch, 2);
-    uint32_t rate = kSampleRate, byrate = kSampleRate * 2;
-    memcpy(h + 24, &rate, 4);
-    memcpy(h + 28, &byrate, 4);
-    uint16_t align = 2, bits = 16;
-    memcpy(h + 32, &align, 2);
-    memcpy(h + 34, &bits, 2);
-    memcpy(h + 36, "data", 4);
-    memcpy(h + 40, &databytes, 4);
-}
-
 // ── 录音+上传任务(chunked 边录边传;8KB staging 绕 Nagle) ──
 static void IdeaRecTask(void* arg) {
     int plan = s_rec_plan.load();
     char url[160];
     unsigned char rid[6];
     esp_fill_random(rid, sizeof(rid));   // id 须匹配服务端 ^[0-9a-f]{6,32}$
-    snprintf(url, sizeof(url), "%s/v1/voice/%02x%02x%02x%02x%02x%02x?dur=%d",
-             kIdeaBase, rid[0], rid[1], rid[2], rid[3], rid[4], rid[5], plan);
+    // 走 Pi 上传中转(aiohttp 解码 chunked;ECS noteserver 不收 chunked,
+    // 400 not audio 实锤),Pi 收完包 WAV 头转投 noteserver
+    snprintf(url, sizeof(url),
+             "http://192.168.1.200:8766/api/idea/voice-relay-upload"
+             "?id=%02x%02x%02x%02x%02x%02x&cat=idea",
+             rid[0], rid[1], rid[2], rid[3], rid[4], rid[5]);
 
     s_failed.store(true);
     esp_http_client_config_t cfg = {};
@@ -183,7 +165,6 @@ static void IdeaRecTask(void* arg) {
     cfg.buffer_size = 1024;
     cfg.buffer_size_tx = 512;
     cfg.timeout_ms = 15000;
-    cfg.cert_pem = kIdeaCACert;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         ESP_LOGE(TAG, "http init failed");
@@ -194,8 +175,7 @@ static void IdeaRecTask(void* arg) {
         vTaskDelete(nullptr);
         return;
     }
-    esp_http_client_set_header(client, "Content-Type", "audio/wav");
-    ApplyAuth(client);
+    esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
     if (esp_http_client_open(client, -1) != ESP_OK) {
         ESP_LOGE(TAG, "open failed");
         esp_http_client_cleanup(client);
@@ -207,16 +187,10 @@ static void IdeaRecTask(void* arg) {
         return;
     }
 
-    // WAV 头(计划时长尺寸;提前停补静音,播放器容错截断)
-    uint8_t hdr[44];
-    BuildWavHeader(hdr, plan);
-    esp_http_client_chunk_write_begin(client, sizeof(hdr));
-    esp_http_client_write(client, (const char*)hdr, sizeof(hdr));
-    esp_http_client_chunk_write_end(client, false);
-
-    // 头部 500ms 静音占位(麦克风冷启动 DC 冲击 + TLS 握手积压丢弃)
+    // raw PCM 流(无头;Pi 端打包 WAV);头部 500ms 静音占位(麦克风
+    // 冷启动 DC 冲击 + TLS 握手积压丢弃)
     static uint8_t zero[512] = {};
-    size_t sent = sizeof(hdr);
+    size_t sent = 0;
     size_t sent_sil = 0;
     const size_t sil_total = (size_t)kSampleRate / 2 * 2;
     while (sent_sil < sil_total) {
