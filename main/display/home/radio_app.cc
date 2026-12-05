@@ -50,32 +50,26 @@ static const char* TAG = "radio";
 // ── 动态电台表(2026-11-02,同 Tab5): 中继 /radio/stations 下发为准,
 // 增删台只改 relay 一处。固定结构数组(BSS ~800B)+计数;写入只发生在
 // LVGL 锁内(FetchStations 任务),所有读者都在 LVGL 线程 → 无需额外锁。
-// 内置 19 台作离线兜底(与 relay STATIONS 同步维护)。
+// 内置 9 台 = 本机实际生效表(2026-12-06 用户定稿:英文台排最上):中继表
+// 2026-12 起换 oneapp 同源全量 205 台(JSON ~26KB),远超 FetchStations 的
+// body[2048] → 解析必失败 → 恒走内置表。本机增删台改这里(key 取自 Pi
+// radio_stations.py,总数 ≤ kRadioBuiltInStations 预算内)。
 struct StationDyn {
     char name[28];
     char key[12];
     int freq;   // 0.1MHz;0=无 FM 频点(网络台)
 };
 static StationDyn s_st[kRadioMaxStations] = {
-    {"深圳交通广播",    "szjt",  1062},
-    {"深圳新闻广播",    "szxw",  898},
-    {"深圳飞扬971",     "szfy",  971},
-    {"深圳生活广播",    "szsh",  942},
-    {"央广中国之声",    "zgzs",  0},
-    {"央广经济之声",    "jjzs",  0},
-    {"广东音乐之声",    "gdyy",  993},
-    {"羊城交通广播",    "gdyz",  1052},
-    {"广东新闻FM91.4",  "gdxw",  914},
-    {"珠江经济FM97.4",  "zjjs",  974},
+    // 英文台在前
     {"BBC World Service", "bbcws", 0},
     {"NPR News",        "npr",   0},
     {"CNN 新闻",        "cnn",   0},
-    {"CNN 国际台",      "cnni",  0},
     {"MSNBC 新闻",      "msnbc", 0},
-    {"WNYC 纽约公共",   "wnyc",  0},
-    {"WBEZ 芝加哥公共", "wbez",  0},
-    {"KEXP 独立音乐",   "kexp",  0},
-    {"Radio Paradise",  "rp",    0},
+    {"深圳交通广播",    "szjt",  1062},
+    {"深圳飞扬971",     "szfy",  971},
+    {"深圳生活广播",    "szsh",  942},
+    {"羊城交通广播",    "gdyz",  1052},
+    {"CGTN 环球资讯", "n1fa8ca", 0},
 };
 static int s_st_n = kRadioBuiltInStations;
 static const char* kRelayBase = "http://192.168.1.200:8769";
@@ -724,7 +718,7 @@ void RadioApp::Create(lv_obj_t* parent) {
     // 两行×N 台,14 台时 28 个 label 把播放期堆压到 2.5K(largest 576B)
     // → WDT,合并后对齐内存预算。
     // 动态表(2026-11-02): 前 14 台 label 失败仍 fail(原预算基线);
-    // 超出部分(内置 19/中继可到 22)失败只 break 降级——台名不显示
+    // 超出部分(多于内置台数/中继可到 22)失败只 break 降级——台名不显示
     // 但选台/播放照常,不值得为它挡住整个 app。
     for (int i = 0; i < s_st_n && i < kMaxStations; i++) {
         name_labels_[i] = mk_label(root_, C_FG);

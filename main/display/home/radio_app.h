@@ -7,7 +7,8 @@
 // 起居室 HomePod。外部输出走中继 /radio/<key>/play_on + /cmd 端点,
 // 本机不播音(NVS 持久化,电台列表首行切换)。
 // 动态电台表(2026-11-02,同 Tab5): 进 app 拉 /radio/stations,增删台
-// 只改中继一处;内置表离线兜底。
+// 只改中继一处;内置表离线兜底。2026-12 起中继为 205 台全量表,本机
+// 拉不动(缓冲 2KB)→ 内置表即本机生效表,增删台改 radio_app.cc 的 s_st。
 // 交互:短按上/下=音量,长按上/下=频道列表(列表内短按上下选择,OK 播放
 // 并返回;列表首行=输出切换),OK=播放/暂停,长按 OK=退出。
 
@@ -17,9 +18,9 @@
 #include "lvgl.h"
 
 // 动态电台表上限(类外: radio_app.cc 的文件级静态数组要用)。
-// 22=内置 19 台+中继余量;label 池超 14 个的部分创建失败只降级不阻止进 app。
+// 22=内置 9 台+中继余量;label 池超出内置台数的部分创建失败只降级不阻止进 app。
 inline constexpr int kRadioMaxStations = 22;
-inline constexpr int kRadioBuiltInStations = 19;   // 内置兜底数(与 relay 同步)
+inline constexpr int kRadioBuiltInStations = 9;    // 内置表台数(与 radio_app.cc s_st 条数同步)
 
 class RadioApp {
 public:
