@@ -138,16 +138,15 @@ bool HomeScreen::HandleLauncherKey(int key) {
 void HomeScreen::SwitchApp(int idx) {
     if (idx == 17) {
         if (idx == current_app_ && IdeaApp::Get().Active()) return;
-        if (current_app_ >= 0) {
-            if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
-                if (current_app_ == 15) HermesApp::Get().Destroy();
-                lvgl_port_unlock();
-            }
+        if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+            if (current_app_ == 15) HermesApp::Get().Destroy();
+            // 销毁老 APP → 建立新 APP 全程同锁,无渲染间隙
+            current_app_ = idx;
+            Hide();
+            IdeaApp::Get().Create(lv_screen_active());
+            IdeaApp::Get().Enter();
+            lvgl_port_unlock();
         }
-        current_app_ = idx;
-        Hide();
-        IdeaApp::Get().Create(lv_screen_active());
-        IdeaApp::Get().Enter();
         return;
     }
     if (idx == 16) {
@@ -159,17 +158,16 @@ void HomeScreen::SwitchApp(int idx) {
     }
     if (idx != 15) return;
     if (idx == current_app_ && HermesApp::Get().Active()) return;
-    if (current_app_ >= 0) {
-        if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
-            if (current_app_ == 15) HermesApp::Get().Destroy();
-            if (current_app_ == 17) IdeaApp::Get().Destroy();
-            lvgl_port_unlock();
-        }
+    if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+        if (current_app_ == 15) HermesApp::Get().Destroy();
+        if (current_app_ == 17) IdeaApp::Get().Destroy();
+        // 同上:销毁老 APP → 建立新 APP 全程同锁
+        current_app_ = idx;
+        Hide();   // 主页让位(Show() 有 current_app_ 守卫,双保险)
+        HermesApp::Get().Create(lv_screen_active());
+        HermesApp::Get().Enter();
+        lvgl_port_unlock();
     }
-    current_app_ = idx;
-    Hide();   // 主页让位(Show() 有 current_app_ 守卫,双保险)
-    HermesApp::Get().Create(lv_screen_active());
-    HermesApp::Get().Enter();
 }
 
 void HomeScreen::EnterXiaozhiChat() {
@@ -191,10 +189,15 @@ bool HomeScreen::ExitCurrentApp() {
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         if (idx == 15) HermesApp::Get().Destroy();
         if (idx == 17) IdeaApp::Get().Destroy();
+        // 同锁内恢复主页:销毁与 Show 之间不能让 LVGL 渲染,否则露出一帧
+        // 底下的小智空闲页(用户看到的"闪一下小智")
+        current_app_ = -1;
+        Show();
         lvgl_port_unlock();
+    } else {
+        current_app_ = -1;
     }
     last_exited_app_ = idx;
-    current_app_ = -1;
     return true;
 }
 

@@ -821,7 +821,7 @@ void IdeaApp::Create(lv_obj_t* parent) {
     // 录音 OSD:屏幕中央浮层(半透明黑框,红边闪烁=录音中),MIC 图标+计时
     osd_ = lv_obj_create(root_);
     if (osd_ == nullptr) { fail(); return; }
-    lv_obj_set_size(osd_, 140, 60);   // 生来即终尺寸
+    lv_obj_set_size(osd_, 108, 60);   // 生来即终尺寸;宽度收窄(用户反馈)
     lv_obj_align(osd_, LV_ALIGN_CENTER, 0, -10);
     lv_obj_set_style_bg_color(osd_, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(osd_, LV_OPA_80, 0);
@@ -833,8 +833,8 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_obj_clear_flag(osd_, LV_OBJ_FLAG_SCROLLABLE);
     osd_time_ = lv_label_create(osd_);
     if (osd_time_ == nullptr) { fail(); return; }
-    lv_obj_set_size(osd_time_, 84, 24);
-    lv_obj_set_pos(osd_time_, 44, 18);
+    lv_obj_set_size(osd_time_, 56, 24);
+    lv_obj_set_pos(osd_time_, 40, 18);
     lv_label_set_long_mode(osd_time_, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_font(osd_time_, &font_osd_digits_22, 0);
     lv_obj_set_style_text_color(osd_time_, lv_color_hex(C_FG), 0);
@@ -842,7 +842,7 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_obj_t* mic = lv_image_create(osd_);
     if (mic == nullptr) { fail(); return; }
     lv_image_set_src(mic, &img_mic);
-    lv_obj_set_pos(mic, 16, 18);
+    lv_obj_set_pos(mic, 12, 18);
     lv_obj_add_flag(osd_, LV_OBJ_FLAG_HIDDEN);
 
     // 播放 OSD:喇叭图标(声波层 300ms 闪烁=播放动画)+计时+进度条,绿边闪
