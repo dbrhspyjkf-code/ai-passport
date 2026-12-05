@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <mutex>
 #include <ctime>
+#include <cstdlib>
 
 LV_FONT_DECLARE(font_home_cn_16);
 
@@ -192,10 +193,13 @@ static void IdeaRecTask(void* arg) {
         ESP_LOGE(TAG, "header write failed");
     }
 
-    // 主循环:边录边传,至 10s;OK 再按=提前停(补静音)
-    uint8_t buf[1024];
+    // 主循环:边录边攒 8KB staging 整块再写(≥MSS 序列绕开 Nagle 小包
+    // 停滞——1KB 小包每写被 Nagle 卡 ~250ms ≈ 环容量 → 周期性丢段,
+    // 实锤"有节奏的杂音");OK 再按=提前停(补静音)
+    static uint8_t stage[8000];
     static uint8_t zero[512] = {};
     size_t sent = sizeof(hdr);
+    size_t slen = 0;
     uint32_t rec_start = now_ms();
     int last_sec = 0;
     bool early = false;
@@ -219,7 +223,8 @@ static void IdeaRecTask(void* arg) {
         }
         sent += sil_total;
     }
-    while (sent < (size_t)kRecBytes + sizeof(hdr)) {
+    const size_t kTotalBytes = (size_t)kRecBytes + sizeof(hdr);
+    while (sent < kTotalBytes) {
         if (!early && (s_rec_stop.load() || now_ms() - rec_start >= kRecSec * 1000)) {
             early = true;
             g_idea_recording.store(false);
@@ -227,29 +232,33 @@ static void IdeaRecTask(void* arg) {
             s_rec_sec.store(kRecSec);
             ESP_LOGI(TAG, "capture end (early=%d), padding/uploading", (int)s_rec_stop.load());
         }
-        size_t got = RingPop(buf, sizeof(buf));
-        const uint8_t* p = buf;
-        if (got == 0) {
-            if (!early) {
-                vTaskDelay(pdMS_TO_TICKS(10));
-                int sec = (int)((now_ms() - rec_start) / 1000);
-                if (sec != last_sec) {
-                    last_sec = sec;
-                    s_rec_sec.store(sec + 1);
-                }
-                continue;
+        // 攒 stage
+        size_t got = RingPop(stage + slen, sizeof(stage) - slen);
+        if (got) slen += got;
+        if (!early && slen < sizeof(stage)) {
+            if (got == 0) vTaskDelay(pdMS_TO_TICKS(10));
+            int sec = (int)((now_ms() - rec_start) / 1000);
+            if (sec != last_sec) {
+                last_sec = sec;
+                s_rec_sec.store(sec + 1);
             }
-            p = zero;
-            got = sizeof(zero);
+            continue;
         }
-        size_t remain = (size_t)kRecBytes + sizeof(hdr) - sent;
-        if (got > remain) got = remain;
-        int w = esp_http_client_write(client, (const char*)p, got);
+        // early: 零填满 stage(凑总长)
+        while (slen < sizeof(stage)) {
+            size_t n = sizeof(zero);
+            if (n > sizeof(stage) - slen) n = sizeof(stage) - slen;
+            memcpy(stage + slen, zero, n);
+            slen += n;
+        }
+        if (slen > kTotalBytes - sent) slen = kTotalBytes - sent;
+        int w = esp_http_client_write(client, (const char*)stage, slen);
         if (w < 0) {
-            ESP_LOGE(TAG, "chunk write failed");
+            ESP_LOGE(TAG, "stage write failed");
             break;
         }
-        sent += got;
+        sent += slen;
+        slen = 0;
     }
     s_state.store(2);   // 保存中(服务端落盘+组响应)
 
@@ -327,6 +336,14 @@ static void IdeaFetchTask(void* arg) {
     Entry ents[24];
     int n = 0;
     int total = 0;
+    // 列表时间显示用本地时区(glm_service 同款惯例;系统钟=UTC)
+    static bool tz_done = false;
+    if (!tz_done) {
+        setenv("TZ", "CST-8", 1);
+        tzset();
+        tz_done = true;
+    }
+
     cJSON* root = (len > 0) ? cJSON_Parse(body) : nullptr;
     if (root != nullptr) {
         const cJSON* notes = cJSON_GetObjectItem(root, "notes");
@@ -385,6 +402,10 @@ static void IdeaFetchTask(void* arg) {
         } else {
             char snippet[48];
             snprintf(snippet, sizeof(snippet), "%.42s", ents[i].text);
+            // 截断回退到 UTF-8 边界(切半字符=乱码尾巴)
+            int bl = (int)strlen(snippet);
+            while (bl > 0 && ((unsigned char)snippet[bl] & 0xC0) == 0x80) bl--;
+            snippet[bl] = '\0';
             off += snprintf(out + off, sizeof(out) - off, "%s %s\n",
                             tbuf, snippet);
         }
