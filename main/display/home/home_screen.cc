@@ -42,6 +42,28 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     lv_label_set_text(title_label_, "语音助手");
     lv_obj_align(title_label_, LV_ALIGN_TOP_MID, 0, 14);
 
+    // 顶行左:WiFi 信号条(4 格阶梯,亮格数随 RSSI);右:电量文本
+    static const int kBarH[4] = {5, 8, 11, 14};
+    for (int i = 0; i < 4; i++) {
+        wifi_bars_[i] = lv_obj_create(root_);
+        if (wifi_bars_[i] == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
+        lv_obj_set_size(wifi_bars_[i], 5, kBarH[i]);
+        lv_obj_set_pos(wifi_bars_[i], 12 + i * 7, 30 - kBarH[i]);
+        lv_obj_set_style_bg_color(wifi_bars_[i], lv_color_hex(C_DIM), 0);
+        lv_obj_set_style_bg_opa(wifi_bars_[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(wifi_bars_[i], 0, 0);
+        lv_obj_set_style_radius(wifi_bars_[i], 1, 0);
+        lv_obj_set_style_pad_all(wifi_bars_[i], 0, 0);
+        lv_obj_set_scrollbar_mode(wifi_bars_[i], LV_SCROLLBAR_MODE_OFF);
+        lv_obj_clear_flag(wifi_bars_[i], LV_OBJ_FLAG_SCROLLABLE);
+    }
+    battery_label_ = lv_label_create(root_);
+    if (battery_label_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
+    lv_obj_set_style_text_font(battery_label_, &font_home_cn_16, 0);
+    lv_obj_set_style_text_color(battery_label_, lv_color_hex(C_FG), 0);
+    lv_label_set_text(battery_label_, "");
+    lv_obj_align(battery_label_, LV_ALIGN_TOP_RIGHT, -10, 12);
+
     // 两行模式行(与全功能版工具夹同款样式:图标左+名称,52px 高)
     static const char* kNames[kModeCount] = {"Hermes", "小智"};
     for (int i = 0; i < kModeCount; i++) {
@@ -63,7 +85,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
         lv_obj_set_style_text_font(name, &font_home_cn_16, 0);
         lv_obj_set_style_text_color(name, lv_color_hex(C_FG), 0);
         lv_label_set_text(name, kNames[i]);
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 20, 0);
+        lv_obj_align(name, LV_ALIGN_CENTER, 0, 0);
     }
 
     hint_label_ = lv_label_create(root_);
@@ -173,7 +195,8 @@ void HomeScreen::RebuildTheme() {
     if (root_ != nullptr && lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         lv_obj_delete(root_);
         root_ = nullptr;
-        title_label_ = hint_label_ = nullptr;
+        title_label_ = hint_label_ = battery_label_ = nullptr;
+        for (int i = 0; i < 4; i++) wifi_bars_[i] = nullptr;
         for (int i = 0; i < kModeCount; i++) rows_[i] = nullptr;
         lvgl_port_unlock();
     }
@@ -181,4 +204,28 @@ void HomeScreen::RebuildTheme() {
     lv_obj_t* parent = lv_screen_active();
     Create(parent, home_font_);
     if (was_visible) Show();
+}
+
+void HomeScreen::RefreshStatus(int rssi, int battery, bool charging) {
+    if (root_ == nullptr) return;
+    // 信号条亮格:>-55 四格 / -55..-67 三格 / -67..-79 两格 / 其余一格
+    static int s_last_lit = -1;
+    int lit = 1;
+    if (rssi >= -55) lit = 4;
+    else if (rssi >= -67) lit = 3;
+    else if (rssi >= -79) lit = 2;
+    if (lit != s_last_lit && wifi_bars_[0] != nullptr) {
+        for (int i = 0; i < 4; i++) {
+            lv_obj_set_style_bg_color(wifi_bars_[i],
+                lv_color_hex(i < lit ? C_FG : C_DIM), 0);
+        }
+        s_last_lit = lit;
+    }
+    if (battery_label_ != nullptr) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), charging ? "%d%%+" : "%d%%", battery);
+        if (strcmp(buf, lv_label_get_text(battery_label_)) != 0) {
+            lv_label_set_text(battery_label_, buf);
+        }
+    }
 }

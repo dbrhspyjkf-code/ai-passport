@@ -10,6 +10,7 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
+#include "esp_wifi.h"
 #include "dynamic_glyph_cache.h"
 #include "home/home_screen.h"
 #include "idle_dim.h"
@@ -294,7 +295,10 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
             lv_label_set_text(battery_label_, battery_icon_);
         }
         if (home_screen_ != nullptr) {
-            home_screen_->RefreshBattery(battery_level, charging);
+            wifi_ap_record_t ap;
+            int rssi = -100;
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) rssi = ap.rssi;
+            home_screen_->RefreshStatus(rssi, battery_level, charging);
         }
 
         // Check low battery popup only when clock tick event is triggered

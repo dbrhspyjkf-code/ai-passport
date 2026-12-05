@@ -24,10 +24,11 @@ public:
     void Hide();
     bool Visible() const { return visible_; }
 
-    // 全功能版的时钟/电量/邮件刷新;本固件为空操作。
+    // 全功能版的时钟/邮件刷新;本固件为空操作。
     void RefreshClock() {}
-    void RefreshBattery(int level, bool charging) {}
     void SetMailUnread(int count) {}
+    // 菜单顶行状态:左 WiFi 信号条 / 右电量(lvgl_display 1Hz 调)
+    void RefreshStatus(int rssi, int battery, bool charging);
 
     // 菜单键:0=UP 1=DOWN 2=OK_CLICK 3=OK_LONG。返回 true 表示已消费。
     bool HandleLauncherKey(int key);
@@ -48,6 +49,8 @@ private:
     static const int kModeCount = 2;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* title_label_ = nullptr;
+    lv_obj_t* wifi_bars_[4] = {};     // 信号条(左)
+    lv_obj_t* battery_label_ = nullptr;  // 电量(右)
     lv_obj_t* rows_[kModeCount] = {};
     lv_obj_t* hint_label_ = nullptr;
     int sel_ = 0;
