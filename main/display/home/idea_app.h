@@ -12,6 +12,8 @@
 #include "lvgl.h"
 
 LV_IMAGE_DECLARE(img_mic);
+LV_IMAGE_DECLARE(img_spk);
+LV_IMAGE_DECLARE(img_spk_wave);
 
 class IdeaApp {
 public:
@@ -39,7 +41,14 @@ private:
     lv_obj_t* labels_[kViewRows] = {};               // 框内文字
     lv_obj_t* hint_label_ = nullptr;
     lv_obj_t* osd_ = nullptr;            // 录音 OSD(中央框:MIC 图标+计时)
-    lv_obj_t* osd_time_ = nullptr;       // OSD 计时文字(pixel clock 字体)
+    lv_obj_t* osd_time_ = nullptr;       // OSD 计时文字(osd digits 字体)
+    lv_obj_t* play_osd_ = nullptr;       // 播放 OSD(喇叭图标+计时+进度条)
+    lv_obj_t* play_wave_ = nullptr;      // 播放声波层(闪烁=播放动画)
+    lv_obj_t* play_time_ = nullptr;      // 播放计时文字
+    lv_obj_t* play_bar_ = nullptr;       // 播放进度条(lv_bar)
+    lv_obj_t* view_ = nullptr;           // 文字查看 OSD(整条内容)
+    lv_obj_t* view_scroll_ = nullptr;    // 查看区滚动容器
+    lv_obj_t* view_label_ = nullptr;     // 查看区全文标签
     lv_timer_t* ui_timer_ = nullptr;
     lv_timer_t* restore_timer_ = nullptr;
 

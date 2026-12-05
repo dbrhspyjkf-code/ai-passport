@@ -41,7 +41,7 @@
 #include <mutex>
 
 LV_FONT_DECLARE(font_home_cn_16);
-LV_FONT_DECLARE(font_pixel_clock_20);   // 计时数字(0-9 与冒号,20px 像素体)
+LV_FONT_DECLARE(font_osd_digits_22);     // OSD 计时数字(0-9 与冒号,22px 抗锯齿)
 
 #define TAG "idea"
 
@@ -72,6 +72,8 @@ static std::atomic<bool> s_play_alive{false};
 static std::atomic<bool> s_del_alive{false};
 static std::atomic<bool> s_play_stop{false};
 static std::atomic<bool> s_playing{false};
+static std::atomic<uint32_t> s_play_bytes{0};   // 已喂 codec 的字节数(播放进度)
+static std::atomic<uint32_t> s_play_total{0};   // 总字节数(=条目 dur×32000,近似)
 
 static std::mutex s_ring_mu;
 static uint8_t* s_ring = nullptr;
@@ -90,6 +92,7 @@ struct IdeaEnt {
     uint32_t ts = 0;
     char id[20];
     char text[64];
+    char* full = nullptr;    // 文字条目全文(堆,fetch 换代时释放);查看 OSD 用
 };
 static IdeaEnt s_ents[IdeaApp::kMaxEnts];
 static int s_ent_n = 0;
@@ -107,6 +110,9 @@ static int s_last_sel = -1;
 static int s_last_top = -1;
 static int s_last_osd_sec = -1;         // OSD 计时上次显示值
 static bool s_last_osd_flash = false;   // OSD 红边闪烁相位
+static int s_last_play_sec = -1;        // 播放 OSD 计时上次显示值
+static bool s_last_play_flash = false;  // 播放绿边闪烁相位
+static int s_last_play_pct = -1;        // 播放进度条上次值(千分比)
 
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
 
@@ -480,16 +486,21 @@ static void IdeaRecTask(void* arg) {
     vTaskDelete(nullptr);
 }
 
-static void PlayFinish(esp_http_client_handle_t client, char* id, bool failed);
+struct PlayArgs { char id[20]; int dur_s; };   // heap 拷贝,任务负责释放
+
+static void PlayFinish(esp_http_client_handle_t client, PlayArgs* pa, bool failed);
 
 // ── 播放任务(流式下载 → codec 直写,radio 模式) ──
 // 走 Pi 中转(明文 LAN):设备 TLS 缓冲 8K 收不了 ECS 16K TLS 记录,
 // 大文件下载中途断——Pi 全速拉 ECS 后转喂(部署见 Pi main.py voice-relay)
+
 static void IdeaPlayTask(void* arg) {
-    char* id = (char*)arg;   // heap 拷贝,任务负责释放
+    PlayArgs* pa = (PlayArgs*)arg;
     char url[128];
     snprintf(url, sizeof(url),
-             "http://192.168.1.200:8766/api/idea/voice-relay?id=%s", id);
+             "http://192.168.1.200:8766/api/idea/voice-relay?id=%s", pa->id);
+    s_play_bytes.store(0);
+    s_play_total.store(pa->dur_s > 0 ? (uint32_t)pa->dur_s * kSampleRate * 2 : 0);
 
     s_failed.store(true);
     esp_http_client_config_t cfg = {};
@@ -499,7 +510,7 @@ static void IdeaPlayTask(void* arg) {
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         ESP_LOGE(TAG, "play init failed");
-        PlayFinish(client, id, true);
+        PlayFinish(client, pa, true);
         return;
     }
     esp_err_t oerr = esp_http_client_open(client, 0);
@@ -507,7 +518,7 @@ static void IdeaPlayTask(void* arg) {
     int status = esp_http_client_get_status_code(client);
     if (oerr != ESP_OK || status != 200) {
         ESP_LOGE(TAG, "play open failed: %s status=%d", esp_err_to_name(oerr), status);
-        PlayFinish(client, id, true);
+        PlayFinish(client, pa, true);
         return;
     }
 
@@ -557,22 +568,23 @@ static void IdeaPlayTask(void* arg) {
         while (samples > 0 && !s_play_stop.load() && !s_stop.load()) {
             size_t take = samples < 512 ? samples : 512;
             codec->OutputData(p, take);
+            s_play_bytes.fetch_add((uint32_t)(take * 2), std::memory_order_relaxed);
             Application::GetInstance().GetAudioService().NotifyExternalOutput();
             p += take;
             samples -= take;
         }
     }
-    PlayFinish(client, id, failed);
+    PlayFinish(client, pa, failed);
 }
 
 // 播放收尾(所有出口共用):回收连接+按结果清/置失败标志+放行下一次播放。
 // s_play_alive 必须清零——不清则第二条永远点不响、退出后协议也永不重建
-static void PlayFinish(esp_http_client_handle_t client, char* id, bool failed) {
+static void PlayFinish(esp_http_client_handle_t client, PlayArgs* pa, bool failed) {
     if (client != nullptr) {
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
     }
-    free(id);
+    free(pa);
     ESP_LOGI(TAG, "play end: failed=%d", (int)failed);
     s_failed.store(failed);
     s_playing.store(false);
@@ -676,6 +688,8 @@ static void IdeaFetchTask(void* arg) {
 
     int total = 0;
     int n = 0;
+    IdeaEnt local[IdeaApp::kMaxEnts];   // 先解析到本地,持锁瞬间换代(含 full 指针)
+    for (int i = 0; i < IdeaApp::kMaxEnts; ++i) local[i] = IdeaEnt{};
     cJSON* root = (len > 0) ? cJSON_Parse(body) : nullptr;
     if (root != nullptr) {
         const cJSON* notes = cJSON_GetObjectItem(root, "notes");
@@ -688,8 +702,7 @@ static void IdeaFetchTask(void* arg) {
                 bool voice = cJSON_IsString(kd) && strcmp(kd->valuestring, "voice") == 0;
                 const cJSON* ct = cJSON_GetObjectItem(it, "ts");
                 if (!cJSON_IsNumber(ct)) continue;
-                s_ents[n] = IdeaEnt{};
-                IdeaEnt& e = s_ents[n];
+                IdeaEnt& e = local[n];
                 double tv = ct->valuedouble;
                 if (tv > 1e12) tv /= 1000.0;   // ts 单位不一致: voice=ms text=秒
                 e.ts = (uint32_t)tv;
@@ -697,7 +710,19 @@ static void IdeaFetchTask(void* arg) {
                 const cJSON* du = cJSON_GetObjectItem(it, "dur");
                 e.dur = cJSON_IsNumber(du) ? du->valueint : 0;
                 const cJSON* tx = cJSON_GetObjectItem(it, "text");
-                if (cJSON_IsString(tx)) snprintf(e.text, sizeof(e.text), "%.56s", tx->valuestring);
+                if (cJSON_IsString(tx)) {
+                    snprintf(e.text, sizeof(e.text), "%.56s", tx->valuestring);
+                    if (!voice) {
+                        // 文字条目存全文(查看 OSD);限长防长文吃光堆
+                        size_t tl = strlen(tx->valuestring);
+                        if (tl > 1000) tl = 1000;
+                        e.full = (char*)malloc(tl + 1);
+                        if (e.full != nullptr) {
+                            memcpy(e.full, tx->valuestring, tl);
+                            e.full[tl] = '\0';
+                        }
+                    }
+                }
                 const cJSON* ii = cJSON_GetObjectItem(it, "id");
                 if (cJSON_IsString(ii)) snprintf(e.id, sizeof(e.id), "%s", ii->valuestring);
                 const cJSON* vc = cJSON_GetObjectItem(it, "vct");
@@ -710,6 +735,10 @@ static void IdeaFetchTask(void* arg) {
     }
     {
         std::lock_guard<std::mutex> lk(s_ui_mu);
+        for (int i = 0; i < s_ent_n && i < IdeaApp::kMaxEnts; ++i) {
+            free(s_ents[i].full);   // 上一代全文
+        }
+        memcpy(s_ents, local, sizeof(local));
         s_ent_n = n;
         s_count = total;
         s_status[0] = '\0';
@@ -780,8 +809,8 @@ void IdeaApp::Create(lv_obj_t* parent) {
         lv_obj_t* lab = lv_label_create(row);
         labels_[i] = lab;
         if (lab == nullptr) { fail(); return; }
-        lv_obj_set_size(lab, 200, 20);
-        lv_obj_set_pos(lab, 8, 3);
+        lv_obj_set_size(lab, 200, LV_SIZE_CONTENT);
+        lv_obj_align(lab, LV_ALIGN_LEFT_MID, 8, 0);   // 垂直居中于行内
         lv_label_set_long_mode(lab, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_font(lab, &font_home_cn_16, 0);
         lv_obj_set_style_text_color(lab, lv_color_hex(C_FG), 0);
@@ -807,7 +836,7 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_obj_set_size(osd_time_, 84, 24);
     lv_obj_set_pos(osd_time_, 44, 18);
     lv_label_set_long_mode(osd_time_, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_font(osd_time_, &font_pixel_clock_20, 0);
+    lv_obj_set_style_text_font(osd_time_, &font_osd_digits_22, 0);
     lv_obj_set_style_text_color(osd_time_, lv_color_hex(C_FG), 0);
     lv_label_set_text(osd_time_, "0:00");
     lv_obj_t* mic = lv_image_create(osd_);
@@ -815,6 +844,80 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_image_set_src(mic, &img_mic);
     lv_obj_set_pos(mic, 16, 18);
     lv_obj_add_flag(osd_, LV_OBJ_FLAG_HIDDEN);
+
+    // 播放 OSD:喇叭图标(声波层 300ms 闪烁=播放动画)+计时+进度条,绿边闪
+    play_osd_ = lv_obj_create(root_);
+    if (play_osd_ == nullptr) { fail(); return; }
+    lv_obj_set_size(play_osd_, 190, 76);
+    lv_obj_align(play_osd_, LV_ALIGN_CENTER, 0, -10);
+    lv_obj_set_style_bg_color(play_osd_, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(play_osd_, LV_OPA_80, 0);
+    lv_obj_set_style_border_color(play_osd_, lv_color_hex(0x20C060), 0);
+    lv_obj_set_style_border_width(play_osd_, 2, 0);
+    lv_obj_set_style_radius(play_osd_, 12, 0);
+    lv_obj_set_style_pad_all(play_osd_, 0, 0);
+    lv_obj_set_scrollbar_mode(play_osd_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(play_osd_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t* spk = lv_image_create(play_osd_);
+    if (spk == nullptr) { fail(); return; }
+    lv_image_set_src(spk, &img_spk);
+    lv_obj_set_pos(spk, 16, 14);
+    play_wave_ = lv_image_create(play_osd_);
+    if (play_wave_ == nullptr) { fail(); return; }
+    lv_image_set_src(play_wave_, &img_spk_wave);
+    lv_obj_set_pos(play_wave_, 16, 14);
+    play_time_ = lv_label_create(play_osd_);
+    if (play_time_ == nullptr) { fail(); return; }
+    lv_obj_set_size(play_time_, 84, 26);
+    lv_obj_set_pos(play_time_, 52, 14);
+    lv_label_set_long_mode(play_time_, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_font(play_time_, &font_osd_digits_22, 0);
+    lv_obj_set_style_text_color(play_time_, lv_color_hex(C_FG), 0);
+    lv_label_set_text(play_time_, "0:00");
+    play_bar_ = lv_bar_create(play_osd_);
+    if (play_bar_ == nullptr) { fail(); return; }
+    lv_obj_set_size(play_bar_, 162, 10);
+    lv_obj_set_pos(play_bar_, 14, 54);
+    lv_bar_set_range(play_bar_, 0, 1000);
+    lv_bar_set_value(play_bar_, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(play_bar_, lv_color_hex(0x081120), LV_PART_MAIN);
+    lv_obj_set_style_border_color(play_bar_, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_set_style_border_width(play_bar_, 1, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(play_bar_, 1, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(play_bar_, lv_color_hex(0x20C060), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(play_bar_, 3, LV_PART_MAIN);
+    lv_obj_set_style_radius(play_bar_, 3, LV_PART_INDICATOR);
+    lv_obj_add_flag(play_osd_, LV_OBJ_FLAG_HIDDEN);
+
+    // 文字查看 OSD:半透明黑框 + 滚动容器 + 全文标签(hermes 字幕同款结构)
+    view_ = lv_obj_create(root_);
+    if (view_ == nullptr) { fail(); return; }
+    lv_obj_set_size(view_, 224, 240);
+    lv_obj_align(view_, LV_ALIGN_CENTER, 0, -6);
+    lv_obj_set_style_bg_color(view_, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(view_, LV_OPA_90, 0);
+    lv_obj_set_style_border_color(view_, lv_color_hex(C_DIM), 0);
+    lv_obj_set_style_border_width(view_, 1, 0);
+    lv_obj_set_style_radius(view_, 10, 0);
+    lv_obj_set_style_pad_all(view_, 0, 0);
+    lv_obj_set_scrollbar_mode(view_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(view_, LV_OBJ_FLAG_SCROLLABLE);
+    view_scroll_ = lv_obj_create(view_);
+    if (view_scroll_ == nullptr) { fail(); return; }
+    lv_obj_set_size(view_scroll_, 208, 224);
+    lv_obj_set_pos(view_scroll_, 8, 8);
+    lv_obj_set_style_bg_opa(view_scroll_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(view_scroll_, 0, 0);
+    lv_obj_set_style_pad_all(view_scroll_, 0, 0);
+    lv_obj_set_scrollbar_mode(view_scroll_, LV_SCROLLBAR_MODE_OFF);
+    view_label_ = lv_label_create(view_scroll_);
+    if (view_label_ == nullptr) { fail(); return; }
+    lv_obj_set_width(view_label_, 200);
+    lv_label_set_long_mode(view_label_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(view_label_, &font_home_cn_16, 0);
+    lv_obj_set_style_text_color(view_label_, lv_color_hex(C_FG), 0);
+    lv_label_set_text(view_label_, "");
+    lv_obj_add_flag(view_, LV_OBJ_FLAG_HIDDEN);
 
     hint_label_ = lv_label_create(root_);
     if (hint_label_ == nullptr) { fail(); return; }
@@ -834,6 +937,9 @@ void IdeaApp::Create(lv_obj_t* parent) {
     rec_pending_ = false;
     s_last_osd_sec = -1;
     s_last_osd_flash = false;
+    s_last_play_sec = -1;
+    s_last_play_flash = false;
+    s_last_play_pct = -1;
 
     ui_timer_ = lv_timer_create([](lv_timer_t*) { IdeaApp::Get().RefreshUi(); }, 300, nullptr);
     lv_timer_pause(ui_timer_);
@@ -882,8 +988,6 @@ void IdeaApp::RefreshUi() {
         }
     } else if (st == 2) {
         snprintf(status, sizeof(status), "上传中…");
-    } else if (st == 3) {
-        snprintf(status, sizeof(status), "播放中… OK 停止");
     } else if (extra[0] != '\0') {
         snprintf(status, sizeof(status), "%s", extra);
     } else if (s_failed.load()) {
@@ -936,6 +1040,54 @@ void IdeaApp::RefreshUi() {
         }
     }
 
+    // 播放 OSD:播放中显示(绿边 300ms 闪烁+声波层闪烁),计时每秒更新,
+    // 进度条按已喂 codec 字节数/条目总字节数走(条目 dur 为 0 时进度条不动)
+    if (play_osd_ != nullptr && play_time_ != nullptr && play_bar_ != nullptr) {
+        if (st == 3) {
+            int sec = (int)(s_play_bytes.load() / ((uint32_t)kSampleRate * 2));
+            bool flash = (now_ms() / 300) & 1;
+            if (sec != s_last_play_sec) {
+                char t[16];
+                snprintf(t, sizeof(t), "%d:%02d", sec / 60, sec % 60);
+                lv_label_set_text(play_time_, t);
+                s_last_play_sec = sec;
+            }
+            if (flash != s_last_play_flash) {
+                // 亮相:绿边全显+声波层出现;暗相:边框变淡+声波层隐藏
+                lv_obj_set_style_border_opa(play_osd_, flash ? LV_OPA_COVER : LV_OPA_30, 0);
+                if (flash) {
+                    lv_obj_clear_flag(play_wave_, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(play_wave_, LV_OBJ_FLAG_HIDDEN);
+                }
+                s_last_play_flash = flash;
+            }
+            uint32_t total = s_play_total.load();
+            int pct = 0;
+            if (total > 0) {
+                pct = (int)((uint64_t)s_play_bytes.load() * 1000 / total);
+                if (pct > 1000) pct = 1000;
+            }
+            if (pct != s_last_play_pct) {
+                lv_bar_set_value(play_bar_, pct, LV_ANIM_OFF);
+                s_last_play_pct = pct;
+            }
+            if (lv_obj_has_flag(play_osd_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(play_osd_, LV_OBJ_FLAG_HIDDEN);
+                s_last_play_sec = -1;
+            }
+        } else if (!lv_obj_has_flag(play_osd_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(play_osd_, LV_OBJ_FLAG_HIDDEN);
+            s_last_play_sec = -1;
+            s_last_play_pct = -1;
+        }
+    }
+
+    // 文字查看 OSD:只在查看态显示(内容在打开时一次性设置)
+    if (view_ != nullptr && st != 4 && !lv_obj_has_flag(view_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(view_, LV_OBJ_FLAG_HIDDEN);
+    }
+
     // 底部提示随状态变:录音/播放中说明该做什么
     if (hint_label_ != nullptr) {
         char hint[64];
@@ -945,6 +1097,8 @@ void IdeaApp::RefreshUi() {
             snprintf(hint, sizeof(hint), "上传中…");
         } else if (st == 3) {
             snprintf(hint, sizeof(hint), "OK 停止播放");
+        } else if (st == 4) {
+            snprintf(hint, sizeof(hint), "上下滚动 · OK 关闭");
         } else {
             snprintf(hint, sizeof(hint), "双击OK 录 · OK 播 · 长按下 删");
         }
@@ -1017,13 +1171,12 @@ void IdeaApp::RefreshUi() {
             lv_label_set_text(labels_[i], lines[i]);
             snprintf(s_last_rows[i], sizeof(s_last_rows[i]), "%.95s", lines[i]);   // 精度限长:-Wformat-truncation 不信二维数组行
         }
-        // 选中态=亮色 2px 边框(同主页菜单);边框变粗会让内容区缩 1px,
-        // 标签位置反向补 1px 防文字跳动
+        // 选中态=亮色 2px 边框(同主页菜单);标签是 LEFT_MID 对齐,
+        // 内容区随边框缩放自动跟随,不会跳
         if (sel_changed) {
             const bool on = shown[i] && (top_ + i == sel_);
             lv_obj_set_style_border_color(rows_[i], lv_color_hex(on ? C_FG : C_DIM), 0);
             lv_obj_set_style_border_width(rows_[i], on ? 2 : 1, 0);
-            lv_obj_set_pos(labels_[i], on ? 7 : 8, on ? 0 : 1);
         }
     }
     s_last_sel = sel_;
@@ -1156,18 +1309,31 @@ void IdeaApp::HandleKey(int key) {
     if (!active_ || root_ == nullptr) return;
     int st = s_state.load();
     switch (key) {
-        case 0:   // UP:上一条(录音/播放中冻结)
+        case 0:   // UP:查看态=上滚;否则上一条(录音/播放中冻结)
+            if (st == 4) {
+                if (view_scroll_ != nullptr) lv_obj_scroll_by(view_scroll_, 0, 60, LV_ANIM_OFF);
+                break;
+            }
             if (st == 1 || st == 3) break;
             if (sel_ > 0) sel_--;
             break;
-        case 1:   // DOWN:下一条
+        case 1:   // DOWN:查看态=下滚;否则下一条
+            if (st == 4) {
+                if (view_scroll_ != nullptr) lv_obj_scroll_by(view_scroll_, 0, -60, LV_ANIM_OFF);
+                break;
+            }
             if (st == 1 || st == 3) break;
             {
                 std::lock_guard<std::mutex> lk(s_ui_mu);
                 if (sel_ < s_ent_n - 1) sel_++;
             }
             break;
-        case 2:   // OK:播放中=停止;录音中=结束并上传;语音行=播放;文字行=无
+        case 2:   // OK:查看态=关闭;播放中=停止;录音中=结束并上传;语音行=播放;文字行=打开查看
+            if (st == 4) {
+                if (view_ != nullptr) lv_obj_add_flag(view_, LV_OBJ_FLAG_HIDDEN);
+                s_state.store(0);
+                break;
+            }
             if (st == 3) {
                 s_play_stop.store(true);
                 break;
@@ -1193,26 +1359,52 @@ void IdeaApp::HandleKey(int key) {
                     }
                 }
                 // 录音任务/输入还在时不许起播(codec 锁会被读麦任务占死)
+                int dur_s = 0;
+                if (play_ok) {
+                    std::lock_guard<std::mutex> lk(s_ui_mu);
+                    dur_s = s_ents[sel_].dur;
+                }
                 if (play_ok && !s_play_alive.load() && !s_rec_alive.load()) {
                     rec_pending_ = false;   // 用户改了主意:不再等停播后开录
-                    char* id = strdup(idbuf);
+                    PlayArgs* pa = (PlayArgs*)malloc(sizeof(PlayArgs));
+                    if (pa == nullptr) break;
+                    snprintf(pa->id, sizeof(pa->id), "%s", idbuf);
+                    pa->dur_s = dur_s;
                     s_play_stop.store(false);
                     s_play_alive.store(true);
                     s_state.store(3);
-                    ESP_LOGI(TAG, "play start: id=%s", id);
+                    ESP_LOGI(TAG, "play start: id=%s dur=%ds", pa->id, pa->dur_s);
                     TaskHandle_t th = nullptr;
-                    if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, id, 1, &th) != pdPASS) {
+                    if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, pa, 1, &th) != pdPASS) {
                         ESP_LOGW(TAG, "play create fail (largest=%u), retry 300ms",
                                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
                         vTaskDelay(pdMS_TO_TICKS(300));
-                        if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, id, 1, &th) != pdPASS) {
+                        if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, pa, 1, &th) != pdPASS) {
                             ESP_LOGE(TAG, "play create fail x2");
-                            free(id);
+                            free(pa);
                             s_play_alive.store(false);
                             s_state.store(0);
                         }
                     }
                     (void)th;
+                } else if (!play_ok) {
+                    // 非可播语音:文字条目 → 打开全文查看 OSD
+                    char* full = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(s_ui_mu);
+                        if (sel_ >= 0 && sel_ < s_ent_n && s_ents[sel_].full != nullptr) {
+                            full = strdup(s_ents[sel_].full);   // 锁内拷贝,防换代释放
+                        }
+                    }
+                    if (full != nullptr && view_ != nullptr && view_label_ != nullptr) {
+                        lv_label_set_text(view_label_, full);
+                        free(full);
+                        lv_obj_scroll_to(view_scroll_, 0, 0, LV_ANIM_OFF);   // 回到顶部
+                        lv_obj_clear_flag(view_, LV_OBJ_FLAG_HIDDEN);
+                        s_state.store(4);
+                    } else if (full != nullptr) {
+                        free(full);
+                    }
                 }
             }
             break;
@@ -1241,7 +1433,12 @@ void IdeaApp::HandleKey(int key) {
             }
             break;
         }
-        case 6: { // 双击 OK:录音开始/结束(任意行)
+        case 6: { // 双击 OK:录音开始/结束(任意行;查看态先关闭)
+            if (st == 4) {
+                if (view_ != nullptr) lv_obj_add_flag(view_, LV_OBJ_FLAG_HIDDEN);
+                s_state.store(0);
+                break;
+            }
             if (st == 1) {
                 s_rec_stop.store(true);   // 结束录音 → 上传
                 break;
