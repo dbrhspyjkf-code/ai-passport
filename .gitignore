@@ -22,3 +22,6 @@ mmap_generate_*.h
 /main/boards/folotoy/ai-passport/wifi_defaults.h
 /main/display/home/sonos_secrets.h
 /main/display/home/pod_secrets.h
+
+# 想法云 token(私有)
+main/display/home/idea_token.h

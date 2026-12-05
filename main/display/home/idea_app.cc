@@ -8,6 +8,8 @@
 //   - LVGL 对象 5 个,rx/任务不碰 LVGL,UI 定时器 300ms 刷文本
 
 #include "idea_app.h"
+#include "idea_ca.h"
+#include "idea_token.h"
 #include "theme.h"
 #include "application.h"
 #include "board.h"
@@ -39,7 +41,7 @@ LV_FONT_DECLARE(font_home_cn_16);
 #define C_FG theme::fg()
 #define C_DIM theme::dim()
 
-static constexpr const char* kIdeaBase = "http://192.168.1.200:8766";
+static constexpr const char* kIdeaBase = "https://oneapp.apisz.top";
 static constexpr int kRecSec = 10;                 // 定长录音秒数
 static constexpr size_t kRingCap = 8192;           // 2 的幂;256ms @16k
 static constexpr int kSampleRate = 16000;
@@ -72,6 +74,14 @@ static char s_last_status[96];
 static char s_last_list[1200];
 
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
+
+static bool TokenReady() { return IDEA_TOKEN[0] != '\0'; }
+
+static void ApplyAuth(esp_http_client_handle_t h) {
+    char bearer[96];
+    snprintf(bearer, sizeof(bearer), "Bearer %s", IDEA_TOKEN);
+    esp_http_client_set_header(h, "Authorization", bearer);
+}
 
 // ── 麦克风 tap(AudioInputTask 每读 10ms 调一次) ──
 static std::atomic<bool> g_idea_recording{false};
@@ -140,10 +150,9 @@ static void IdeaRecTask(void* arg) {
     char url[192];
     uint64_t ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
     snprintf(url, sizeof(url),
-             "%s/api/idea/voice-upload?id=%llu-%08x&dur=%d&mime=audio/wav"
-             "&cat=idea&ts=%llu",
+             "%s/v1/voice/%llu-%08x?dur=%d",
              kIdeaBase, (unsigned long long)ms,
-             (unsigned)esp_random(), kRecSec, (unsigned long long)ms);
+             (unsigned)esp_random(), kRecSec);
 
     s_failed.store(true);   // 失败为默认,成功才清
     esp_http_client_config_t cfg = {};
@@ -152,6 +161,7 @@ static void IdeaRecTask(void* arg) {
     cfg.buffer_size = 1024;
     cfg.buffer_size_tx = 512;
     cfg.timeout_ms = 15000;
+    cfg.cert_pem = kIdeaCACert;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         ESP_LOGE(TAG, "http init failed");
@@ -161,6 +171,8 @@ static void IdeaRecTask(void* arg) {
         vTaskDelete(nullptr);
         return;
     }
+    esp_http_client_set_header(client, "Content-Type", "audio/wav");
+    ApplyAuth(client);
     if (esp_http_client_open(client, -1) != ESP_OK) {
         ESP_LOGE(TAG, "open failed");
         esp_http_client_cleanup(client);
@@ -241,14 +253,25 @@ static void IdeaRecTask(void* arg) {
 static void IdeaFetchTask(void* arg) {
     static char body[4096];
     s_fetching.store(true);
+    if (!TokenReady()) {
+        std::lock_guard<std::mutex> lk(s_list_mu);
+        snprintf(s_list, sizeof(s_list), "未配置 token(idea_token.h)");
+        s_list_dirty = true;
+        s_count.store(-2);
+        s_fetching.store(false);
+        vTaskDelete(nullptr);
+        return;
+    }
     int len = 0;
     esp_http_client_config_t cfg = {};
-    std::string url = std::string(kIdeaBase) + "/api/idea/all";
+    std::string url = std::string(kIdeaBase) + "/v1/notes?limit=30";
     cfg.url = url.c_str();
-    cfg.timeout_ms = 6000;
+    cfg.timeout_ms = 8000;
     cfg.buffer_size = 1024;
+    cfg.cert_pem = kIdeaCACert;
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
     if (h) {
+        ApplyAuth(h);
         if (esp_http_client_open(h, 0) == ESP_OK) {
             esp_http_client_fetch_headers(h);
             if (esp_http_client_get_status_code(h) == 200) {
@@ -272,35 +295,27 @@ static void IdeaFetchTask(void* arg) {
     int total = 0;
     cJSON* root = (len > 0) ? cJSON_Parse(body) : nullptr;
     if (root != nullptr) {
-        const cJSON* texts = cJSON_GetObjectItem(root, "texts");
-        const cJSON* voices = cJSON_GetObjectItem(root, "voices");
-        if (cJSON_IsArray(texts)) {
+        const cJSON* notes = cJSON_GetObjectItem(root, "notes");
+        if (cJSON_IsArray(notes)) {
             const cJSON* it = nullptr;
-            cJSON_ArrayForEach(it, texts) {
+            cJSON_ArrayForEach(it, notes) {
                 total++;
                 if (n >= 24) continue;
-                const cJSON* ct = cJSON_GetObjectItem(it, "createdAt");
-                const cJSON* tx = cJSON_GetObjectItem(it, "text");
-                if (!cJSON_IsNumber(ct) || !cJSON_IsString(tx)) continue;
-                ents[n].ts = (uint32_t)(ct->valuedouble / 1000ULL);
-                ents[n].voice = false;
-                ents[n].dur = 0;
-                ents[n].text = tx->valuestring;
-                n++;
-            }
-        }
-        if (cJSON_IsArray(voices)) {
-            const cJSON* it = nullptr;
-            cJSON_ArrayForEach(it, voices) {
-                total++;
-                if (n >= 24) continue;
-                const cJSON* ct = cJSON_GetObjectItem(it, "createdAt");
-                const cJSON* du = cJSON_GetObjectItem(it, "dur");
+                const cJSON* ct = cJSON_GetObjectItem(it, "ts");
                 if (!cJSON_IsNumber(ct)) continue;
-                ents[n].ts = (uint32_t)(ct->valuedouble / 1000ULL);
-                ents[n].voice = true;
-                ents[n].dur = cJSON_IsNumber(du) ? du->valueint : 0;
-                ents[n].text = "";
+                bool voice = false;
+                int dur = 0;
+                const cJSON* kd = cJSON_GetObjectItem(it, "kind");
+                if (cJSON_IsString(kd) && strcmp(kd->valuestring, "voice") == 0) {
+                    voice = true;
+                    const cJSON* du = cJSON_GetObjectItem(it, "dur");
+                    dur = cJSON_IsNumber(du) ? du->valueint : 0;
+                }
+                const cJSON* tx = cJSON_GetObjectItem(it, "text");
+                ents[n].ts = (uint32_t)ct->valuedouble;   // noteserver ts=秒
+                ents[n].voice = voice;
+                ents[n].dur = dur;
+                ents[n].text = cJSON_IsString(tx) ? tx->valuestring : "";
                 n++;
             }
         }
