@@ -915,6 +915,7 @@ void IdeaApp::HandleKey(int key) {
                 codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
             }
             break;
+        }
         default:
             break;
     }
