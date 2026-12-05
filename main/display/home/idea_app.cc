@@ -1040,8 +1040,9 @@ void IdeaApp::RefreshUi() {
         }
     }
 
-    // 播放 OSD:播放中显示(绿边 300ms 闪烁+声波层闪烁),计时每秒更新,
-    // 进度条按已喂 codec 字节数/条目总字节数走(条目 dur 为 0 时进度条不动)
+    // 播放 OSD:播放中显示(边框恒定不闪——用户反馈;动画只剩声波层 300ms
+    // 闪烁),计时每秒更新,进度条按已喂 codec 字节数/条目总字节数走
+    // (条目 dur 为 0 时进度条不动)
     if (play_osd_ != nullptr && play_time_ != nullptr && play_bar_ != nullptr) {
         if (st == 3) {
             int sec = (int)(s_play_bytes.load() / ((uint32_t)kSampleRate * 2));
@@ -1053,8 +1054,7 @@ void IdeaApp::RefreshUi() {
                 s_last_play_sec = sec;
             }
             if (flash != s_last_play_flash) {
-                // 亮相:绿边全显+声波层出现;暗相:边框变淡+声波层隐藏
-                lv_obj_set_style_border_opa(play_osd_, flash ? LV_OPA_COVER : LV_OPA_30, 0);
+                // 只有声波层闪烁;边框恒定(曾与边框同相闪,用户不要)
                 if (flash) {
                     lv_obj_clear_flag(play_wave_, LV_OBJ_FLAG_HIDDEN);
                 } else {
