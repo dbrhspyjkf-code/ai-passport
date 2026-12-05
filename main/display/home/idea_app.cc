@@ -176,7 +176,9 @@ static void IdeaRecTask(void* arg) {
         return;
     }
     esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
-    if (esp_http_client_open(client, -1) != ESP_OK) {
+    // Content-Length 定长模式(计划字节已知;提前停补静音凑满)。
+    // chunked 实测: esp_http_client 分帧与 Pi aiohttp 对接返回 400。
+    if (esp_http_client_open(client, (int)((size_t)kSampleRate * plan * 2)) != ESP_OK) {
         ESP_LOGE(TAG, "open failed");
         esp_http_client_cleanup(client);
         Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
@@ -208,15 +210,15 @@ static void IdeaRecTask(void* arg) {
     uint32_t rec_start = now_ms();
     int last_sec = 0;
     bool early = false;
-    // chunked 流:录到计划时长或用户提前停即结束(不补静音——WAV 头为
-    // 计划尺寸的占位,播放器按实际 EOF 截断;dur 元数据≈计划时长)
-    while (!s_stop.load()) {
+    // 主循环:边录边传至计划时长;提前停=补静音凑满(Content-Length 已承诺)
+    const size_t kTotalBytes = (size_t)kSampleRate * plan * 2;
+    while (sent < kTotalBytes && !s_stop.load()) {
         if (!early && (s_rec_stop.load() || now_ms() - rec_start >= plan * 1000)) {
             early = true;
             g_idea_recording.store(false);
             Application::GetInstance().GetAudioService().ForceInputActive(false);
             s_rec_sec.store(plan);
-            ESP_LOGI(TAG, "capture end (early=%d), finishing upload", (int)s_rec_stop.load());
+            ESP_LOGI(TAG, "capture end (early=%d), padding/uploading", (int)s_rec_stop.load());
         }
         size_t got = RingPop(stage + slen, sizeof(stage) - slen);
         if (got) slen += got;
@@ -230,19 +232,16 @@ static void IdeaRecTask(void* arg) {
                 }
                 continue;
             }
-            // early 且环已空:把残段写完就收流
-            if (slen > 0) {
-                esp_http_client_chunk_write_begin(client, slen);
-                esp_http_client_write(client, (const char*)stage, slen);
-                esp_http_client_chunk_write_end(client, false);
-                sent += slen;
-                slen = 0;
+            // early 且环空:静音填满 stage
+            while (slen < sizeof(stage)) {
+                size_t n = sizeof(zero);
+                if (n > sizeof(stage) - slen) n = sizeof(stage) - slen;
+                memcpy(stage + slen, zero, n);
+                slen += n;
             }
-            break;
         }
-        esp_http_client_chunk_write_begin(client, slen);
+        if (slen > kTotalBytes - sent) slen = kTotalBytes - sent;
         int w = esp_http_client_write(client, (const char*)stage, slen);
-        esp_http_client_chunk_write_end(client, false);
         if (w < 0) {
             ESP_LOGE(TAG, "stage write failed");
             break;
@@ -250,7 +249,6 @@ static void IdeaRecTask(void* arg) {
         sent += slen;
         slen = 0;
     }
-    esp_http_client_chunk_write_end(client, true);
     s_state.store(2);   // 保存中
 
     esp_http_client_fetch_headers(client);
@@ -282,7 +280,7 @@ static void IdeaPlayTask(void* arg) {
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.buffer_size = 2048;
-    cfg.timeout_ms = 10000;
+    cfg.timeout_ms = 4000;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) {
         free(id);
@@ -323,6 +321,7 @@ static void IdeaPlayTask(void* arg) {
             int code = -1, flags = 0;
             esp_http_client_get_and_clear_last_tls_error(client, &code, &flags);
             if (n == -ESP_ERR_HTTP_EAGAIN && eagain_streak++ < 50) {
+                if (s_play_stop.load() || s_stop.load()) break;   // 停止优先于重试
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
