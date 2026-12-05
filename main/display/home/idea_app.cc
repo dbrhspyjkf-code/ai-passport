@@ -270,14 +270,28 @@ static void IdeaFetchTask(void* arg) {
     cfg.buffer_size = 1024;
     cfg.cert_pem = kIdeaCACert;
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (h) {
+    if (h == nullptr) {
+        ESP_LOGE(TAG, "fetch: http init failed");
+    } else {
         ApplyAuth(h);
-        if (esp_http_client_open(h, 0) == ESP_OK) {
-            esp_http_client_fetch_headers(h);
-            if (esp_http_client_get_status_code(h) == 200) {
+        esp_err_t oerr = esp_http_client_open(h, 0);
+        ESP_LOGI(TAG, "fetch: open=%s", esp_err_to_name(oerr));
+        if (oerr == ESP_OK) {
+            int hlen = esp_http_client_fetch_headers(h);
+            int status = esp_http_client_get_status_code(h);
+            ESP_LOGI(TAG, "fetch: hdr_len=%d status=%d", hlen, status);
+            if (status == 200) {
                 len = esp_http_client_read(h, body, sizeof(body) - 1);
                 if (len < 0) len = 0;
+            } else {
+                int code = -1, flags = 0;
+                esp_http_client_get_and_clear_last_tls_error(h, &code, &flags);
+                ESP_LOGE(TAG, "http err: code=0x%x flags=0x%x", code, flags);
             }
+        } else {
+            int code = -1, flags = 0;
+            esp_http_client_get_and_clear_last_tls_error(h, &code, &flags);
+            ESP_LOGE(TAG, "connect fail: tls_code=0x%x flags=0x%x", code, flags);
         }
         esp_http_client_close(h);
         esp_http_client_cleanup(h);
@@ -452,7 +466,7 @@ void IdeaApp::RefreshUi() {
     if (s_need_fetch.exchange(false)) {
         if (!s_fetching.load() && !s_running.load()) {
             s_fetching.store(true);
-            if (xTaskCreate(IdeaFetchTask, "idea_fetch", 4096, nullptr, 1, nullptr) != pdPASS) {
+            if (xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) != pdPASS) {
                 s_fetching.store(false);
                 s_need_fetch.store(true);   // 下个 tick 重试
             }
@@ -586,7 +600,7 @@ void IdeaApp::HandleKey(int key) {
                 StartSession();
                 if (s_ring == nullptr) break;
             }
-            if (xTaskCreate(IdeaRecTask, "idea_rec", 4096, nullptr, 2, nullptr) == pdPASS) {
+            if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, nullptr) == pdPASS) {
                 s_running.store(true);
                 s_state.store(1);
                 s_rec_stop.store(false);
