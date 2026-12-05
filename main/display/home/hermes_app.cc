@@ -21,7 +21,6 @@
 #include "display.h"
 #include "audio_codec.h"
 #include "audio_service.h"
-#include "poller.h"
 #include "cJSON.h"
 #include <web_socket.h>
 
@@ -641,6 +640,7 @@ static void HermesNetTask(void* arg) {
         bool clean_stop = s_stop.load();
         ws.reset();   // EspTcp 析构 join rx 任务,回调不会再进来
         SpkAbort();
+        Application::GetInstance().GetAudioService().ForceInputActive(false);
         s_mic_open.store(false);
         s_mic_end.store(false);
         s_mic_cancel.store(false);
@@ -804,10 +804,9 @@ void HermesApp::StartSession() {
     s_spk_exited.store(false);
     s_state.store(H_OFF);
 
-    // 单住户模式(收音机 MP3 时代验证过的组合)
+    // Hermes 专用固件:无 poller/小智协议,无需单住户拆除——
+    // 直接释放字形缓存即可(全功能版的 ResetProtocol 组合见 9f22d6b)
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
-    Poller::Get().Stop();
-    Application::GetInstance().ResetProtocol();   // Schedule 异步拆 MQTT/TLS
     Application::GetInstance().GetAudioService().ReleaseRadioMemory();
     AudioService::SetInputTap(&HermesMicTap);
 
@@ -838,23 +837,22 @@ void HermesApp::StartSession() {
 
 void HermesApp::StopSession() {
     AudioService::SetInputTap(nullptr);
+    Application::GetInstance().GetAudioService().ForceInputActive(false);
     s_stop.store(true);
     s_mic_open.store(false);
     s_spk_active.store(false);
     s_state.store(H_OFF);
 
-    // 退出收尾:等任务退净(环释放后堆才干净),再恢复协议/poller。
-    // Destroy 不等待(LVGL 锁内等待会饿死 taskLVGL),用定时器轮询。
+    // 退出收尾:等任务退净(环释放后堆才干净)即完成——专用固件无
+    // 协议/poller 需要恢复。Destroy 不等待(LVGL 锁内等待会饿死
+    // taskLVGL),用定时器轮询。
     if (restore_timer_ != nullptr) return;
     restore_timer_ = lv_timer_create([](lv_timer_t* t) {
         HermesApp& app = HermesApp::Get();
         if (s_running.load()) return;   // 任务收尾中(net 任务最多 Connect 超时 10s)
         lv_timer_delete(t);
         app.restore_timer_ = nullptr;
-        Application::GetInstance().GetAudioService().PrecreateDecoder();
-        Application::GetInstance().ReinitProtocolForRadio();
-        Poller::Get().Start();
-        ESP_LOGI(TAG, "protocol/poller restored");
+        ESP_LOGI(TAG, "session restored (no protocol/poller in hermes-only build)");
     }, 800, nullptr);
 }
 
@@ -889,12 +887,15 @@ static void StartTalk() {
              "\"rate\":16000,\"format\":\"pcm16\",\"mode\":\"tap\"}",
              (unsigned long)uid, (int)sid);
     EnqueueText(msg);
+    // 无唤醒词模型:输入任务默认挂起,录音期强制读麦(tap 才有数据)
+    Application::GetInstance().GetAudioService().ForceInputActive(true);
     s_state.store(H_RECORDING);
     ESP_LOGI(TAG, "talk start uid=%lu sid=%d", (unsigned long)uid, (int)sid);
 }
 
 static void StopTalk(bool send) {
     if (!s_mic_open.exchange(false)) return;
+    Application::GetInstance().GetAudioService().ForceInputActive(false);
     uint32_t dur = now_ms() - s_rec_start_ms;
     s_mic_dur_ms.store(dur);
     if (send && dur >= 250) {

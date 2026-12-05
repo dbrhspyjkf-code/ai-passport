@@ -168,6 +168,20 @@ public:
     // channels = 每样本通道数(本板 mono)。 nullptr=卸载。
     using InputTap = void (*)(const int16_t* samples, size_t n, int channels);
     static void SetInputTap(InputTap tap) { s_input_tap_ = tap; }
+
+    // 强制输入任务读麦。本板无 WakeNet 模型(HasWakeWord=false),
+    // EnableWakeWordDetection(true) 实际清位 → AudioInputTask 默认
+    // 挂起不读 I2S,tap 永远不触发。录音期置 AUDIO_PROCESSOR 位:
+    // 输入任务照常 ReadAudioData(引擎 Feed 在无模式启用时安全空转),
+    // 解除后恢复挂起。注意 EnableVoiceProcessing 会覆盖此位——
+    // 小智语音与 Hermes 对讲互斥使用,不并发。
+    void ForceInputActive(bool enable) {
+        if (enable) {
+            xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+        } else {
+            xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+        }
+    }
     void SetModelsList(srmodel_list_t* models_list);
 
 private:

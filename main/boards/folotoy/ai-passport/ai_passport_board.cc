@@ -6,21 +6,7 @@
 #include "config.h"
 #include "assets/lang_config.h"
 #include "cw2017_battery_monitor.h"
-#include "display/home/finance_app.h"
 #include "display/home/home_screen.h"
-#include "display/home/tetris_app.h"
-#include "display/home/flappy_app.h"
-#include "display/home/radio_app.h"
-#include "display/home/games_app.h"
-#include "display/home/media_app.h"
-#include "display/home/answer_app.h"
-#include "display/home/player_app.h"
-#include "display/home/timer_app.h"
-#include "display/home/mail_app.h"
-#include "display/home/tools_app.h"
-#include "display/home/opi_app.h"
-#include "display/home/health_app.h"
-#include "display/home/lottery_app.h"
 #include "display/home/hermes_app.h"
 #include "display/home/theme.h"
 #include "display/idle_dim.h"
@@ -135,129 +121,24 @@ private:
         adc_cfg.max = BSP_ADC_BUTTON_OK_MAX;
         adc_button_[kAdcButtonOk] = new AdcButton(adc_cfg);
 
-        auto& finance = FinanceApp::Get();
         auto up = adc_button_[kAdcButtonUp];
         auto down = adc_button_[kAdcButtonDown];
         auto ok = adc_button_[kAdcButtonOk];
 
         // 任意按键按下即视为用户交互:立即从闲置降亮度状态恢复。
-        // 游戏高频操作绑"按下瞬间"(OnPressDown)而非释放(OnClick):
-        // Flappy 拍翅即时触发。
-        auto wake_or_gamekey = [](int key) {
-            IdleDim::Get().Notify();
-            if (FlappyApp::Get().Active()) {
-                Application::GetInstance().Schedule([key]() {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        FlappyApp::Get().HandleKey(key);
-                        lvgl_port_unlock();
-                    }
-                });
-            }
-        };
-        up->OnPressDown([wake_or_gamekey]() { wake_or_gamekey(0); });
-        down->OnPressDown([wake_or_gamekey]() { wake_or_gamekey(1); });
-        ok->OnPressDown([wake_or_gamekey]() { wake_or_gamekey(2); });
+        auto wake = [](int key) { IdleDim::Get().Notify(); (void)key; };
+        up->OnPressDown([wake]() { wake(0); });
+        down->OnPressDown([wake]() { wake(1); });
+        ok->OnPressDown([wake]() { wake(2); });
 
-        // ============ UP 键 ============
-        // 短按: APP 内功能 / 主页=launcher
-        up->OnClick([this, &finance]() {
-            Application::GetInstance().Schedule([this, &finance]() {
-                if (finance.Active()) {
+        // ── 路由(Hermes 专用固件):APP 内给 Hermes,主页给启动器 ──
+        // UP 短按: Hermes=音量+;主页=音量+(单格启动器无上下)
+        up->OnClick([this]() {
+            Application::GetInstance().Schedule([this]() {
+                auto& hermes = HermesApp::Get();
+                if (hermes.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        finance.HandleKey(FinanceApp::KEY_UP);
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& games = GamesApp::Get();
-                if (games.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        games.HandleKey(0);   // 文件夹:上一项
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& tetris = TetrisApp::Get();
-                if (tetris.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        tetris.HandleKey(0);   // 左移
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& flappy = FlappyApp::Get();
-                if (flappy.Active()) return;   // 拍翅已在按下瞬间处理(OnPressDown)
-                auto& radioU = RadioApp::Get();
-                if (radioU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        radioU.HandleKey(0);   // 收音机:短按 UP=音量+
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& mediaU = MediaApp::Get();
-                if (mediaU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mediaU.HandleKey(0);   // 播放文件夹:上一项
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& player = PlayerApp::Get();
-                if (player.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        player.HandleKey(0);   // 音量+
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& mailU = MailApp::Get();
-                if (mailU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mailU.HandleKey(0);   // 上一封
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& toolsU = ToolsApp::Get();
-                if (toolsU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        toolsU.HandleKey(0);   // 工具文件夹:上一项
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& opiU = OpiApp::Get();
-                if (opiU.Active()) return;   // OrangePi:UP/DOWN 无功能,消费
-                auto& healthU = HealthApp::Get();
-                if (healthU.Active()) return;
-                auto& lotteryU = LotteryApp::Get();
-                if (lotteryU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        lotteryU.HandleKey(0);   // 上一页
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }   // 健康:UP/DOWN 无功能,消费
-                auto& hermesU = HermesApp::Get();
-                if (hermesU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        hermesU.HandleKey(0);   // Hermes:音量+
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& timerU = TimerApp::Get();
-                if (timerU.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        timerU.HandleKey(0);   // 上一个预设
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        HomeScreen::Get().HandleLauncherKey(0);
+                        hermes.HandleKey(0);
                         lvgl_port_unlock();
                     }
                     return;
@@ -265,152 +146,27 @@ private:
                 ChangeVolume(10);
             });
         });
-        // 长按 UP: 播放器=上一曲;金融=切tab;收音机=上一台;其他APP=退出;主页=音量100
-        up->OnLongPress([this, &finance]() {
-            Application::GetInstance().Schedule([this, &finance]() {
-                auto& player = PlayerApp::Get();
-                if (player.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        player.HandleKey(4);   // 上一曲
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                if (finance.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        finance.HandleKey(FinanceApp::KEY_UP_LONG);
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& radioUL = RadioApp::Get();
-                if (radioUL.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        radioUL.HandleKey(3);   // 收音机:长按 UP=上一台(退出用长按 OK)
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                // APP=退出即销毁(释放常驻内存);无 APP=一键换主题
+        // UP 长按: APP=退出;主页=切主题
+        up->OnLongPress([this]() {
+            Application::GetInstance().Schedule([this]() {
                 if (HomeScreen::Get().ExitCurrentApp()) {
-                    // 工具子APP(OrangePi12/健康13/双色球14/Hermes15)退出→回工具文件夹
-                    // 娱乐子APP(方块6/Flappy7/收音机8)退出→回娱乐文件夹
-                    int prev = HomeScreen::Get().last_exited_app();
-                    if (prev == 12 || prev == 13 || prev == 14 || prev == 15)
-                        HomeScreen::Get().SwitchApp(11);
-                    else if (prev >= 6 && prev <= 8)
-                        HomeScreen::Get().SwitchApp(5);
-                    return;
+                    return;   // 回到极简主页(无文件夹概念)
                 }
-                {
-                    const char* tn = theme::cycle();
-                    HomeScreen::Get().RebuildTheme();
-                    char msg[32];
-                    snprintf(msg, sizeof(msg), "主题: %s", tn);
-                    GetDisplay()->ShowNotification(msg);
-                }
+                const char* tn = theme::cycle();
+                HomeScreen::Get().RebuildTheme();
+                char msg[32];
+                snprintf(msg, sizeof(msg), "主题: %s", tn);
+                GetDisplay()->ShowNotification(msg);
             });
         });
 
-        // ============ DOWN 键 ============
-        down->OnClick([this, &finance]() {
-            Application::GetInstance().Schedule([this, &finance]() {
-                if (finance.Active()) {
+        // DOWN 短按: Hermes=音量-;主页=音量-
+        down->OnClick([this]() {
+            Application::GetInstance().Schedule([this]() {
+                auto& hermes = HermesApp::Get();
+                if (hermes.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        finance.HandleKey(FinanceApp::KEY_DOWN);
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& games = GamesApp::Get();
-                if (games.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        games.HandleKey(1);   // 文件夹:下一项
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& tetris = TetrisApp::Get();
-                if (tetris.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        tetris.HandleKey(1);   // 右移
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& flappy = FlappyApp::Get();
-                if (flappy.Active()) return;   // 拍翅已在按下瞬间处理(OnPressDown)
-                auto& radioD = RadioApp::Get();
-                if (radioD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        radioD.HandleKey(1);   // 收音机:短按 DOWN=音量-
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& mediaD = MediaApp::Get();
-                if (mediaD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mediaD.HandleKey(1);   // 播放文件夹:下一项
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& player = PlayerApp::Get();
-                if (player.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        player.HandleKey(1);   // 音量-
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& mailD = MailApp::Get();
-                if (mailD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mailD.HandleKey(1);   // 下一封
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& toolsD = ToolsApp::Get();
-                if (toolsD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        toolsD.HandleKey(1);   // 工具文件夹:下一项
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& opiD = OpiApp::Get();
-                if (opiD.Active()) return;   // OrangePi:UP/DOWN 无功能,消费
-                auto& healthD = HealthApp::Get();
-                if (healthD.Active()) return;
-                auto& lotteryD = LotteryApp::Get();
-                if (lotteryD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        lotteryD.HandleKey(1);   // 下一页
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }   // 健康:UP/DOWN 无功能,消费
-                auto& hermesD = HermesApp::Get();
-                if (hermesD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        hermesD.HandleKey(1);   // Hermes:音量-
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& timerD = TimerApp::Get();
-                if (timerD.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        timerD.HandleKey(1);   // 下一个预设
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        HomeScreen::Get().HandleLauncherKey(1);
+                        hermes.HandleKey(1);
                         lvgl_port_unlock();
                     }
                     return;
@@ -418,54 +174,13 @@ private:
                 ChangeVolume(-10);
             });
         });
-        // 长按 DOWN: 播放器=下一曲;金融=切tab;方块=硬降;收音机=下一台;主页=静音
-        down->OnLongPress([this, &finance]() {
-            Application::GetInstance().Schedule([this, &finance]() {
-                auto& player = PlayerApp::Get();
-                if (player.Active()) {
+        // DOWN 长按: Hermes=取消当前对话;主页=静音
+        down->OnLongPress([this]() {
+            Application::GetInstance().Schedule([this]() {
+                auto& hermes = HermesApp::Get();
+                if (hermes.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        player.HandleKey(5);   // 下一曲
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                if (finance.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        finance.HandleKey(FinanceApp::KEY_DOWN_LONG);
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& games = GamesApp::Get();
-                if (games.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        games.HandleKey(1);   // 文件夹:切换选中(两项同效)
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& tetris = TetrisApp::Get();
-                if (tetris.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        tetris.HandleKey(5);   // 硬降
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& flappy = FlappyApp::Get();
-                if (flappy.Active()) return;   // 长按不重复拍翅(按下瞬间已响应)
-                auto& radioDL = RadioApp::Get();
-                if (radioDL.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        radioDL.HandleKey(4);   // 收音机:长按 DOWN=下一台
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& hermesDL = HermesApp::Get();
-                if (hermesDL.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        hermesDL.HandleKey(5);   // Hermes:取消当前对话
+                        hermes.HandleKey(5);   // 取消当前对话/录音
                         lvgl_port_unlock();
                     }
                     return;
@@ -475,191 +190,41 @@ private:
             });
         });
 
-        // 双击 DOWN: 方块=硬降(直接落底,与长按同效但更快)
-        down->OnDoubleClick([this]() {
-            Application::GetInstance().Schedule([this]() {
-                auto& tetris = TetrisApp::Get();
-                if (tetris.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        tetris.HandleKey(5);   // 硬降
-                        lvgl_port_unlock();
-                    }
-                }
-            });
-        });
-
-        // ============ OK 键 ============
-        ok->OnClick([this, &finance]() {
+        // ── OK 键 ──
+        ok->OnClick([this]() {
             ESP_LOGI(TAG, "[key] OK click @%lld", (long long)esp_timer_get_time());
-            Application::GetInstance().Schedule([this, &finance]() {
+            Application::GetInstance().Schedule([this]() {
                 extern int64_t g_ok_longpress_us;
                 if (g_ok_longpress_us != 0 &&
                     esp_timer_get_time() - g_ok_longpress_us < 3000000LL) {
                     return;   // 长按后 3s 内的 click 忽略(ADC 抖动防双触发)
                 }
-                if (finance.Active()) {
+                auto& hermes = HermesApp::Get();
+                if (hermes.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        finance.HandleKey(FinanceApp::KEY_OK);
+                        hermes.HandleKey(2);   // 说话/发送
                         lvgl_port_unlock();
                     }
                     return;
                 }
-                auto& games = GamesApp::Get();
-                if (games.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        games.HandleKey(2);   // 文件夹:进入选中游戏
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& tetris = TetrisApp::Get();
-                if (tetris.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        tetris.HandleKey(2);   // 旋转
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& flappy = FlappyApp::Get();
-                if (flappy.Active()) return;   // 拍翅/开始/重开已在按下瞬间处理
-                auto& radioOk = RadioApp::Get();
-                if (radioOk.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        radioOk.HandleKey(2);   // 收音机:播放/停止
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& mediaOK = MediaApp::Get();
-                if (mediaOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mediaOK.HandleKey(2);   // 播放文件夹:进入选中
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& player = PlayerApp::Get();
-                if (player.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        player.HandleKey(2);   // 播放/暂停
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& mailOK = MailApp::Get();
-                if (mailOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        mailOK.HandleKey(2);   // 刷新
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& toolsOK = ToolsApp::Get();
-                if (toolsOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        toolsOK.HandleKey(2);   // 工具文件夹:进入选中
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& opiOK = OpiApp::Get();
-                if (opiOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        opiOK.HandleKey(2);   // OrangePi:刷新
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& healthOK = HealthApp::Get();
-                if (healthOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        healthOK.HandleKey(2);   // 健康:刷新
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& lotteryOK = LotteryApp::Get();
-                if (lotteryOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        lotteryOK.HandleKey(2);   // 双色球:刷新
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& hermesOK = HermesApp::Get();
-                if (hermesOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        hermesOK.HandleKey(2);   // Hermes:说话/发送
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& timerOK = TimerApp::Get();
-                if (timerOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        timerOK.HandleKey(2);   // 开始/暂停/继续
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& answerOK = AnswerApp::Get();
-                if (answerOK.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        answerOK.HandleKey(2);   // 翻开答案
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                // 主页:对话中/刚结束=切换对话;平静=进选中 APP
-                {
-                    static int64_t s_last_chat_us = 0;
-                    int64_t now_us = esp_timer_get_time();
-                    bool chat_recent =
-                        Application::GetInstance().GetDeviceState() != kDeviceStateIdle ||
-                        (now_us - s_last_chat_us < 5000000LL && s_last_chat_us != 0);
-                    if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle && !chat_recent) {
-                        if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                            HomeScreen::Get().HandleLauncherKey(2);
-                            lvgl_port_unlock();
-                        }
-                    } else {
-                        s_last_chat_us = now_us;
-                        ToggleChat();
-                    }
+                if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                    HomeScreen::Get().HandleLauncherKey(2);   // 打开 Hermes
+                    lvgl_port_unlock();
                 }
             });
         });
-        // 双击 OK: 播放器=切 tab
-        ok->OnDoubleClick([this]() {
-            Application::GetInstance().Schedule([this]() {
-                auto& player = PlayerApp::Get();
-                if (player.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        player.HandleKey(3);
-                        lvgl_port_unlock();
-                    }
-                }
-            });
-        });
-        // 长按 OK: APP=退出即销毁(金融/游戏/播放器等一律销毁,释放常驻
-        // 内存);主页=对话
-        ok->OnLongPress([this, &finance]() {
+        // 长按 OK: APP=退出即销毁;主页=打开 Hermes
+        ok->OnLongPress([this]() {
             ESP_LOGI(TAG, "[key] OK long @%lld", (long long)esp_timer_get_time());
-            Application::GetInstance().Schedule([this, &finance]() {
+            Application::GetInstance().Schedule([this]() {
                 extern int64_t g_ok_longpress_us;
                 g_ok_longpress_us = esp_timer_get_time();
                 if (HomeScreen::Get().ExitCurrentApp()) {
-                    // 工具子APP(OrangePi12/健康13/双色球14/Hermes15)退出→回工具文件夹
-                    // 娱乐子APP(方块6/Flappy7/收音机8)退出→回娱乐文件夹
-                    int prev = HomeScreen::Get().last_exited_app();
-                    if (prev == 12 || prev == 13 || prev == 14 || prev == 15)
-                        HomeScreen::Get().SwitchApp(11);
-                    else if (prev >= 6 && prev <= 8)
-                        HomeScreen::Get().SwitchApp(5);
                     return;
                 }
-                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                    ToggleChat();
+                if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                    HomeScreen::Get().HandleLauncherKey(2);
+                    lvgl_port_unlock();
                 }
             });
         });

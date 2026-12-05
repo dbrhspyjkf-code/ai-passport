@@ -11,19 +11,7 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "dynamic_glyph_cache.h"
-#include "home/finance_app.h"
-#include "home/player_app.h"
-#include "home/tetris_app.h"
-#include "home/answer_app.h"
-#include "home/radio_app.h"
-#include "home/sonos_app.h"
-#include "home/pod_app.h"
-#include "home/timer_app.h"
-#include "home/agenda_service.h"
-#include "home/glm_service.h"
-#include "home/poller.h"
 #include "home/home_screen.h"
-#include "home/weather_service.h"
 #include "idle_dim.h"
 #include "jpg/image_to_jpeg.h"
 #include "lvgl_display.h"
@@ -238,85 +226,28 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         }
     }
 
-    // Update time — idle 时显示像素名片主页并刷新时钟;
-    // 其他状态(听/说/激活/配网)隐藏主页,小智原生界面照常。
-    //
-    // 网络仲裁(本函数 ~1Hz 幂等执行):前台 app 运行时只保留它需要的网络,
-    // 其余后台拉取暂停,回主页恢复——保证各 app 内存足够、网络稳定:
-    //   非 idle(对话/配网) → Stop:释放 12KB 栈,让内存给 TLS/音频
-    //   播放器(内存大户,自握网络) → Stop
-    //   方块/计时/答案(不用网也不依赖 poller) → Pause:停掉后台 HTTP 竞争
-    //   金融/邮件(数据来自 poller)/主页 → 正常运行
-    {
-        // PollerConfig 必须先于任何 Start():本仲裁块可能早于主页创建执行
-        // Start(),而 Start() 会把配置传导给各服务;空配置一旦传导,主页创建
-        // 时的 Start() 会因任务已运行而跳过,合法 URL 永远进不去。
-        static bool s_poller_configured = false;
-        if (!s_poller_configured) {
-            PollerConfig(WEATHER_API_URL, 10, GLM_API_KEY, 5,
-                         HOME_AGENDA_BASE_URL, 5, HOME_MAIL_BASE_URL, 2,
-                         HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
-            s_poller_configured = true;
-        }
-        bool now_idle = (app.GetDeviceState() == kDeviceStateIdle);
-        // 闲置 2 分钟自动降亮度(1Hz 推进;按键按下会立即唤醒)
-        IdleDim::Get().Tick();
-        bool player_on = PlayerApp::Get().Active();
-        bool radio_on = RadioApp::Get().Active();   // 收音机=内存+网络大户,同播放器处理
-        bool quiet_app_on = TetrisApp::Get().Active() || TimerApp::Get().Active() ||
-                            AnswerApp::Get().Active();
-        auto& poller = Poller::Get();
-        if (!now_idle || player_on || radio_on) {
-            poller.Stop();
-        } else if (quiet_app_on) {
-            poller.Start();   // Stop 后可能处于停止态,先确保任务在(幂等)
-            poller.Pause();
-        } else {
-            poller.Start();   // 幂等:已运行则直接返回
-            poller.Resume();
-        }
-    }
+    // Update time — idle 时显示极简主页并自动进入 Hermes 对讲;
+    // 其他状态(听/说/激活/配网)隐藏主页。
+    // Hermes 专用固件:无 poller/后台拉取,网络仲裁整块移除。
+    IdleDim::Get().Tick();   // 闲置自动降亮度(1Hz 推进;按键按下立即唤醒)
     if (app.GetDeviceState() == kDeviceStateIdle) {
-        // 收音机播放期间跳过主页时钟/天气刷新:分钟时钟改字触发像素
-        // 字形渲染(flash XIP),与音频流 DMA 缓存争抢曾致 taskLVGL
-        // 卡死 WDT(整分钟规律性重启,2026-10-24 实锤);退出后下个
-        // 分钟 tick 自动补刷
-        if (RadioApp::Get().Active() && RadioApp::Get().TaskRunning()) {
-            return;
-        }
-        time_t now = time(NULL);
-        struct tm* tm_now = localtime(&now);
         {
             DisplayLockGuard lock(this);
             if (home_screen_ == nullptr) {
-                // 开机内存低谷(MQTT/OTA/音频引擎初始化叠加,慢开机时更深)里建主页
-                // 会撞上 LVGL 样式分配失败→断言(2026-10-25 HomeScreen::Create:313
-                // 实锤)。free<20K 或 largest<6K 时推后一个 tick(1s),最多等 30s。
-                // 2026-11-02 加大:MQTT/TLS 握手(~47KB)+音频+主页同时竞争,
-                // minimal 实测低至 1KB → bad_alloc abort(开机 t≈4.5s 崩溃主因)。
-                static int s_home_defer = 0;
-                uint32_t free_now = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-                uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
-                if ((free_now < 20480 || largest < 6144) && s_home_defer < 30) {
-                    s_home_defer++;
-                    ESP_LOGW(TAG, "defer home screen (%d): free=%u largest=%u",
-                             s_home_defer, (unsigned)free_now, (unsigned)largest);
-                    return;
-                }
                 home_screen_ = &HomeScreen::Get();
                 home_screen_->Create(lv_screen_active(),
                                      static_cast<LvglTheme*>(current_theme_)->text_font()->font());
-                // 其余 6 个 APP 懒创建(首次进入时),减少常驻 LVGL 内存
-                // 主页就绪后启动统一轮询(天气/GLM 用量/行程提醒/金融三 tab)
-                PollerConfig(WEATHER_API_URL, 10, GLM_API_KEY, 5, HOME_AGENDA_BASE_URL, 5, HOME_MAIL_BASE_URL, 2,
-                             HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
-                Poller::Get().Start();
+                home_screen_->Show();
+                // 开机自动进入 Hermes(仅一次;退出后停在主页,OK 再进)
+                static bool s_auto_opened = false;
+                if (!s_auto_opened) {
+                    s_auto_opened = true;
+                    HomeScreen::Get().SwitchApp(15);
+                }
+            } else {
+                home_screen_->Show();
+                home_screen_->RefreshClock();
             }
-            home_screen_->Show();
-            home_screen_->RefreshClock();
-        }
-        if (tm_now != nullptr && tm_now->tm_year >= 2025 - 1900) {
-            last_displayed_clock_min_ = tm_now->tm_hour * 60 + tm_now->tm_min;
         }
     } else {
         // Reset so the clock re-appears immediately when idle resumes.
