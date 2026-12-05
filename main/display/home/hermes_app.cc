@@ -19,6 +19,7 @@
 #include "application.h"
 #include "board.h"
 #include "display.h"
+#include "idle_dim.h"
 #include "audio_codec.h"
 #include "audio_service.h"
 #include "cJSON.h"
@@ -65,6 +66,16 @@ static std::atomic<uint32_t> s_happy_until_ms{0};
 static char s_last_status[96];
 static char s_last_chat[768];
 static bool s_last_pair = false;
+
+// ── 省电与文字驻留 ──
+// READY 态闲置 2 分钟 → 断开会话 + 背光 0(黑屏);任意按键唤醒重连。
+// 闲置钟复用 IdleDim(按键按下/恢复亮度同一来源)。
+constexpr uint32_t kIdleSaveMs = 2 * 60 * 1000;
+constexpr uint32_t kTextHoldMs = 30 * 1000;   // 对话文字停留时长
+static std::atomic<uint32_t> s_last_activity_ms{0};
+static int64_t s_last_text_us = 0;            // s_ui_mu 保护
+static bool s_screen_off = false;             // LVGL 线程独占
+static uint8_t s_saved_bright = 0;
 
 static constexpr const char* kDefaultUrl = "ws://192.168.1.200:8765/gadget";
 static constexpr const char* kDeviceName = "AI Passport";
@@ -135,6 +146,8 @@ static char s_pair_cmd[96];
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
 static int64_t now_us() { return esp_timer_get_time(); }
 
+static void TouchActivity() { s_last_activity_ms.store(now_ms()); }
+
 static void SetNote(const char* text, int seconds) {
     std::lock_guard<std::mutex> lk(s_ui_mu);
     snprintf(s_note, sizeof(s_note), "%s", text);
@@ -145,11 +158,13 @@ static void SetUserText(const char* text) {
     std::lock_guard<std::mutex> lk(s_ui_mu);
     snprintf(s_user, sizeof(s_user), "你: %.180s", text);
     s_reply[0] = '\0';
+    s_last_text_us = now_us();
 }
 
 static void SetReplyText(const char* text) {
     std::lock_guard<std::mutex> lk(s_ui_mu);
     snprintf(s_reply, sizeof(s_reply), "%.380s", text);
+    s_last_text_us = now_us();
 }
 
 static void AppendReplyText(const char* text) {
@@ -157,6 +172,7 @@ static void AppendReplyText(const char* text) {
     size_t len = strlen(s_reply);
     snprintf(s_reply + len, sizeof(s_reply) - len, "%.80s", text);
     s_reply[sizeof(s_reply) - 1] = '\0';
+    s_last_text_us = now_us();
 }
 
 static void EnqueueText(const std::string& s) {
@@ -779,8 +795,10 @@ void HermesApp::Create(lv_obj_t* parent) {
 
     chat_label_ = lv_label_create(root_);
     if (chat_label_ == nullptr) { fail(); return; }
-    lv_obj_set_width(chat_label_, 216);   // 出生即最终宽度(渲染大坑)
-    lv_label_set_long_mode(chat_label_, LV_LABEL_LONG_WRAP);
+    // 出生即最终尺寸(渲染大坑);固定 216×176(≈9 行),超长截断加
+    // 省略号——不与底部键位提示重叠
+    lv_obj_set_size(chat_label_, 216, 176);
+    lv_label_set_long_mode(chat_label_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(chat_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(chat_label_, lv_color_hex(C_FG), 0);
     lv_label_set_text(chat_label_, "");
@@ -829,6 +847,24 @@ void HermesApp::AnimTick() {
     // C3 纪律:仅 set_pos / 显隐 / 样式色与透明度(set_size 不渲染)。
     // 静态变量仅本函数访问,且只在 LVGL 任务运行(单实例)。
     if (root_ == nullptr || orb_ == nullptr) return;
+
+    // ── 深度省电:READY 态闲置 2 分钟 → 断开会话 + 黑屏 ──
+    // 闲置钟用 IdleDim(按键同一来源);对话中(RECORDING/THINKING/
+    // SPEAKING)不算闲置,turn.end 后若总闲置已超时则随之触发。
+    if (!s_screen_off && s_state.load() == H_READY && s_running.load() &&
+        IdleDim::Get().idle_ms() >= kIdleSaveMs) {
+        auto* backlight = Board::GetInstance().GetBacklight();
+        if (backlight != nullptr) {
+            uint8_t cur = backlight->brightness();
+            s_saved_bright = cur > 8 ? cur : 75;   // 与 IdleDim 兜底一致
+            backlight->SetBrightness(0, false);
+            s_screen_off = true;
+            StopSession();   // 断 WS+收任务+释放环(状态→OFF)
+            ESP_LOGI(TAG, "idle %us: disconnect + screen off",
+                     (unsigned)(IdleDim::Get().idle_ms() / 1000));
+        }
+    }
+
     static uint32_t s_next_blink_ms = 0;
     static uint32_t s_blink_until_ms = 0;
     static int s_phase = 0;
@@ -910,18 +946,21 @@ void HermesApp::RefreshUi() {
     {
         std::lock_guard<std::mutex> lk(s_ui_mu);
         int64_t now = now_us();
+        // 对话文字驻留 30s 后自动清空(回复不必一直占屏)
+        if ((s_user[0] != '\0' || s_reply[0] != '\0') &&
+            now - s_last_text_us > (int64_t)kTextHoldMs * 1000) {
+            s_user[0] = '\0';
+            s_reply[0] = '\0';
+        }
         if (s_note[0] != '\0' && now < s_note_until_us) {
             snprintf(status, sizeof(status), "%s", s_note);
         } else {
-            switch (s_state.load()) {
-                case H_CONNECTING: snprintf(status, sizeof(status), "连接中…"); break;
-                case H_HANDSHAKE:  snprintf(status, sizeof(status), "认证中…"); break;
-                case H_UNPAIRED:   snprintf(status, sizeof(status), "等待配对"); break;
-                case H_RECORDING:  snprintf(status, sizeof(status), "说话中… OK 发送"); break;
-                case H_THINKING:   snprintf(status, sizeof(status), "思考中…"); break;
-                case H_SPEAKING:   snprintf(status, sizeof(status), "播报中…"); break;
-                case H_READY:      snprintf(status, sizeof(status), "已连接 · OK 说话"); break;
-                default:           snprintf(status, sizeof(status), "离线 · 重连中"); break;
+            // 顶部只在没连上时提示;已连接各状态由头像表达(底部已有键位提示)
+            int st = s_state.load();
+            if (st == H_OFF || st == H_UNPAIRED) {
+                snprintf(status, sizeof(status), "未连接");
+            } else {
+                status[0] = '\0';
             }
         }
         if (s_state.load() == H_UNPAIRED && s_pair_code[0] != '\0') {
@@ -1150,8 +1189,26 @@ void HermesApp::Destroy() {
     }
 }
 
+void HermesApp::Wake() {
+    // 闲置黑屏后的按键唤醒:亮屏+重开会话。主任务(Schedule)调用。
+    TouchActivity();
+    if (s_screen_off) {
+        s_screen_off = false;
+        auto* backlight = Board::GetInstance().GetBacklight();
+        if (backlight != nullptr) {
+            uint8_t target = s_saved_bright != 0 ? s_saved_bright : 75;
+            backlight->SetBrightness(target, false);
+            ESP_LOGI(TAG, "wake: brightness %u", target);
+        }
+    }
+    if (!s_running.load()) {
+        StartSession();   // 内部自清 s_stop;s_running 期间(收尾中)跳过
+    }
+}
+
 void HermesApp::HandleKey(int key) {
     if (!active_ || root_ == nullptr) return;
+    TouchActivity();
     switch (key) {
         case 0: AdjustVolume(+10); break;    // UP:音量+
         case 1: AdjustVolume(-10); break;    // DOWN:音量-

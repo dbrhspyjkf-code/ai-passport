@@ -126,7 +126,17 @@ private:
         auto ok = adc_button_[kAdcButtonOk];
 
         // 任意按键按下即视为用户交互:立即从闲置降亮度状态恢复。
-        auto wake = [](int key) { IdleDim::Get().Notify(); (void)key; };
+        // 任意按键按下即视为用户交互:立即从闲置降亮度状态恢复;
+        // Hermes 黑屏断连时顺带亮屏+重开会话(需在主任务跑)。
+        auto wake = [](int key) {
+            IdleDim::Get().Notify();
+            (void)key;
+            if (HermesApp::Get().Active()) {
+                Application::GetInstance().Schedule([]() {
+                    HermesApp::Get().Wake();
+                });
+            }
+        };
         up->OnPressDown([wake]() { wake(0); });
         down->OnPressDown([wake]() { wake(1); });
         ok->OnPressDown([wake]() { wake(2); });

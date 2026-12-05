@@ -22,6 +22,8 @@ public:
     void Destroy();
     // 0=UP 1=DOWN 2=OK 5=DOWN长按(取消当前对话)
     void HandleKey(int key);
+    // 闲置黑屏断连后任意按键唤醒:亮屏+重开会话(主任务调用)
+    void Wake();
 
 private:
     HermesApp() = default;

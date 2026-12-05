@@ -42,6 +42,10 @@ void IdleDim::Notify() {
     backlight->SetBrightness(target, false);
 }
 
+uint32_t IdleDim::idle_ms() const {
+    return NowMs() - last_activity_ms_.load();
+}
+
 void IdleDim::Tick() {
     auto* backlight = Board::GetInstance().GetBacklight();
     if (backlight == nullptr) return;

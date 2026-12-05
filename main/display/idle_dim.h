@@ -18,6 +18,9 @@ public:
     // 记录一次用户交互(按键按下)。若当前处于降亮度状态,立即恢复。
     void Notify();
 
+    // 当前已闲置毫秒数(Hermes 深度省电判断用)。
+    uint32_t idle_ms() const;
+
     // 1Hz 调用(UpdateStatusBar 内):推进闲置计时,到点降亮度。
     void Tick();
 
