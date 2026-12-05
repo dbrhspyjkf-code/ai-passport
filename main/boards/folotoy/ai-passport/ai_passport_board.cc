@@ -157,7 +157,7 @@ private:
                 }
                 if (IdeaApp::Get().Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        IdeaApp::Get().HandleKey(0);   // 想法:刷新列表
+                        IdeaApp::Get().HandleKey(0);   // 想法:上一条
                         lvgl_port_unlock();
                     }
                     return;
@@ -175,13 +175,6 @@ private:
         // UP 长按: APP=退出;主页=切主题
         up->OnLongPress([this]() {
             Application::GetInstance().Schedule([this]() {
-                if (IdeaApp::Get().Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        IdeaApp::Get().HandleKey(7);   // 想法:轮换录音时长
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
                 if (HomeScreen::Get().ExitCurrentApp()) {
                     return;   // 回到极简主页(无文件夹概念)
                 }

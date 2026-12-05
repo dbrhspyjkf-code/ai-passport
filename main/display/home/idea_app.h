@@ -2,9 +2,9 @@
 
 // idea_app —— 想法(菜单第 3 行,SwitchApp 17)。ECS noteserver
 // (oneapp.apisz.top,Bearer token 在 git-ignored 的 idea_token.h)。
-//   - 列表: GET /v1/notes (text+voice,时间倒序,边框列表可上下选择)
-//   - 录音: 双击 OK=开始/停止;raw PCM 定长 POST 到 Pi 中转转投 ECS;
-//     长按 UP 轮换时长 10/30/60/120s,提前停补静音
+//   - 列表: GET /v1/notes (text+voice,时间倒序;每条一个框,7 行窗口滚动)
+//   - 录音: 双击 OK 开始/结束,不限时(上限 160s=ECS 单条 5MB);raw PCM
+//     分段定长 POST 到 Pi 中转(每段 5s),Pi 拼接后转投 ECS
 //   - 播放: OK 在语音条目上=经 Pi 中转流式播放(仅 audio/wav)
 //   - 删除: DOWN 长按在条目上=DELETE /v1/notes/<id>
 //   - 会话期拆小智协议(ResetProtocol),退出重建(hermes 同款)
@@ -13,7 +13,8 @@
 
 class IdeaApp {
 public:
-    static const int kMaxRows = 10;      // 最多显示 10 条条目
+    static const int kViewRows = 7;       // 可见行数(每条记录一个框)
+    static const int kMaxEnts = 20;       // 最多缓存条目
 
     static IdeaApp& Get();
 
@@ -22,7 +23,7 @@ public:
     void Enter();
     void Leave();
     void Destroy();
-    // 0=UP 1=DOWN(选择) 2=OK(播放) 5=DOWN长按(删除) 6=双击OK(录音) 7=UP长按(时长)
+    // 0=UP 1=DOWN(选择) 2=OK(播放/停止) 5=DOWN长按(删除) 6=双击OK(录音)
     void HandleKey(int key);
 
 private:
@@ -31,15 +32,19 @@ private:
     bool active_ = false;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* status_label_ = nullptr;
-    lv_obj_t* box_ = nullptr;           // 记录列表边框容器
-    lv_obj_t* rows_[kMaxRows] = {};     // 每条条目一个标签
+    lv_obj_t* box_ = nullptr;                        // 列表区(无框,仅定位)
+    lv_obj_t* rows_[kViewRows] = {};                 // 每条记录一个框(同主页菜单行)
+    lv_obj_t* labels_[kViewRows] = {};               // 框内文字
     lv_obj_t* hint_label_ = nullptr;
     lv_timer_t* ui_timer_ = nullptr;
     lv_timer_t* restore_timer_ = nullptr;
 
-    int sel_ = 0;                       // 当前选中行
+    int sel_ = 0;                        // 当前选中条目
+    int top_ = 0;                        // 窗口首条
+    bool rec_pending_ = false;           // 播放停净后再开录
 
     void StartSession();
+    void StartRecording();
     void StopSession();
     void RefreshUi();
     void fail();
