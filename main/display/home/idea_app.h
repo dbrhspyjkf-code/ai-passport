@@ -11,6 +11,8 @@
 
 #include "lvgl.h"
 
+LV_IMAGE_DECLARE(img_mic);
+
 class IdeaApp {
 public:
     static const int kViewRows = 7;       // 可见行数(每条记录一个框)
@@ -36,6 +38,8 @@ private:
     lv_obj_t* rows_[kViewRows] = {};                 // 每条记录一个框(同主页菜单行)
     lv_obj_t* labels_[kViewRows] = {};               // 框内文字
     lv_obj_t* hint_label_ = nullptr;
+    lv_obj_t* osd_ = nullptr;            // 录音 OSD(中央框:MIC 图标+计时)
+    lv_obj_t* osd_time_ = nullptr;       // OSD 计时文字(pixel clock 字体)
     lv_timer_t* ui_timer_ = nullptr;
     lv_timer_t* restore_timer_ = nullptr;
 

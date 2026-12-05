@@ -41,6 +41,7 @@
 #include <mutex>
 
 LV_FONT_DECLARE(font_home_cn_16);
+LV_FONT_DECLARE(font_pixel_clock_20);   // 计时数字(0-9 与冒号,20px 像素体)
 
 #define TAG "idea"
 
@@ -104,6 +105,8 @@ static char s_last_rows[IdeaApp::kViewRows][96];
 static bool s_row_shown[IdeaApp::kViewRows] = {};
 static int s_last_sel = -1;
 static int s_last_top = -1;
+static int s_last_osd_sec = -1;         // OSD 计时上次显示值
+static bool s_last_osd_flash = false;   // OSD 红边闪烁相位
 
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
 
@@ -747,11 +750,12 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_obj_align(status_label_, LV_ALIGN_TOP_MID, 0, 8);
 
     // 记录列表区:本身无框(只管定位);每条记录自己带一个框,样式同主页
-    // 菜单行(208 宽、圆角 6、暗底、选中=亮色 2px 边框)。一屏 7 行
+    // 菜单行(224 宽、圆角 6、暗底、选中=亮色 2px 边框)。一屏 7 行,行距
+    // 放宽(行高 28/间距 36)——用户反馈此前太紧凑
     box_ = lv_obj_create(root_);
     if (box_ == nullptr) { fail(); return; }
-    lv_obj_set_size(box_, 208, kViewRows * 26 - 2);
-    lv_obj_set_pos(box_, 16, 30);
+    lv_obj_set_size(box_, 224, kViewRows * 36 - 8);
+    lv_obj_set_pos(box_, 8, 30);
     lv_obj_set_style_bg_opa(box_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(box_, 0, 0);
     lv_obj_set_style_radius(box_, 0, 0);
@@ -763,8 +767,8 @@ void IdeaApp::Create(lv_obj_t* parent) {
         lv_obj_t* row = lv_obj_create(box_);
         rows_[i] = row;
         if (row == nullptr) { fail(); return; }
-        lv_obj_set_size(row, 208, 24);   // 生来即终尺寸(C3 事后改尺寸不重绘)
-        lv_obj_set_pos(row, 0, i * 26);
+        lv_obj_set_size(row, 224, 28);   // 生来即终尺寸(C3 事后改尺寸不重绘)
+        lv_obj_set_pos(row, 0, i * 36);
         lv_obj_set_style_bg_color(row, lv_color_hex(0x081120), 0);
         lv_obj_set_style_border_color(row, lv_color_hex(C_DIM), 0);
         lv_obj_set_style_border_width(row, 1, 0);
@@ -776,14 +780,41 @@ void IdeaApp::Create(lv_obj_t* parent) {
         lv_obj_t* lab = lv_label_create(row);
         labels_[i] = lab;
         if (lab == nullptr) { fail(); return; }
-        lv_obj_set_size(lab, 186, 20);
-        lv_obj_set_pos(lab, 8, 1);
+        lv_obj_set_size(lab, 200, 20);
+        lv_obj_set_pos(lab, 8, 3);
         lv_label_set_long_mode(lab, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_font(lab, &font_home_cn_16, 0);
         lv_obj_set_style_text_color(lab, lv_color_hex(C_FG), 0);
         lv_label_set_text(lab, "");
         lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
     }
+
+    // 录音 OSD:屏幕中央浮层(半透明黑框,红边闪烁=录音中),MIC 图标+计时
+    osd_ = lv_obj_create(root_);
+    if (osd_ == nullptr) { fail(); return; }
+    lv_obj_set_size(osd_, 140, 60);   // 生来即终尺寸
+    lv_obj_align(osd_, LV_ALIGN_CENTER, 0, -10);
+    lv_obj_set_style_bg_color(osd_, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(osd_, LV_OPA_80, 0);
+    lv_obj_set_style_border_color(osd_, lv_color_hex(0xE02020), 0);
+    lv_obj_set_style_border_width(osd_, 2, 0);
+    lv_obj_set_style_radius(osd_, 12, 0);
+    lv_obj_set_style_pad_all(osd_, 0, 0);
+    lv_obj_set_scrollbar_mode(osd_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(osd_, LV_OBJ_FLAG_SCROLLABLE);
+    osd_time_ = lv_label_create(osd_);
+    if (osd_time_ == nullptr) { fail(); return; }
+    lv_obj_set_size(osd_time_, 84, 24);
+    lv_obj_set_pos(osd_time_, 44, 18);
+    lv_label_set_long_mode(osd_time_, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_font(osd_time_, &font_pixel_clock_20, 0);
+    lv_obj_set_style_text_color(osd_time_, lv_color_hex(C_FG), 0);
+    lv_label_set_text(osd_time_, "0:00");
+    lv_obj_t* mic = lv_image_create(osd_);
+    if (mic == nullptr) { fail(); return; }
+    lv_image_set_src(mic, &img_mic);
+    lv_obj_set_pos(mic, 16, 18);
+    lv_obj_add_flag(osd_, LV_OBJ_FLAG_HIDDEN);
 
     hint_label_ = lv_label_create(root_);
     if (hint_label_ == nullptr) { fail(); return; }
@@ -801,6 +832,8 @@ void IdeaApp::Create(lv_obj_t* parent) {
     s_last_top = -1;
     sel_ = top_ = 0;
     rec_pending_ = false;
+    s_last_osd_sec = -1;
+    s_last_osd_flash = false;
 
     ui_timer_ = lv_timer_create([](lv_timer_t*) { IdeaApp::Get().RefreshUi(); }, 300, nullptr);
     lv_timer_pause(ui_timer_);
@@ -817,6 +850,7 @@ void IdeaApp::fail() {
         root_ = nullptr;
     }
     status_label_ = box_ = hint_label_ = nullptr;
+    osd_ = osd_time_ = nullptr;
     for (int i = 0; i < kViewRows; i++) rows_[i] = labels_[i] = nullptr;
 }
 
@@ -874,6 +908,32 @@ void IdeaApp::RefreshUi() {
     if (strcmp(status, s_last_status) != 0) {
         lv_label_set_text(status_label_, status);
         snprintf(s_last_status, sizeof(s_last_status), "%s", status);
+    }
+
+    // 录音 OSD:录音中显示(中央框,红边按 300ms 闪烁),计时每秒更新;
+    // 其他状态隐藏。全部走"与上次不同才动"的 C3 显示纪律
+    if (osd_ != nullptr && osd_time_ != nullptr) {
+        if (st == 1) {
+            int sec = s_rec_sec.load();
+            bool flash = (now_ms() / 300) & 1;
+            if (sec != s_last_osd_sec) {
+                char t[16];
+                snprintf(t, sizeof(t), "%d:%02d", sec / 60, sec % 60);
+                lv_label_set_text(osd_time_, t);
+                s_last_osd_sec = sec;
+            }
+            if (flash != s_last_osd_flash) {
+                lv_obj_set_style_border_opa(osd_, flash ? LV_OPA_COVER : LV_OPA_30, 0);
+                s_last_osd_flash = flash;
+            }
+            if (lv_obj_has_flag(osd_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(osd_, LV_OBJ_FLAG_HIDDEN);
+                s_last_osd_sec = -1;          // 重现时强制重发计时
+            }
+        } else if (!lv_obj_has_flag(osd_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(osd_, LV_OBJ_FLAG_HIDDEN);
+            s_last_osd_sec = -1;
+        }
     }
 
     // 底部提示随状态变:录音/播放中说明该做什么
