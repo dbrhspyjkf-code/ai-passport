@@ -53,14 +53,10 @@ LV_IMAGE_DECLARE(img_hermes_avatar);    // hermes.png → RGB565A8 100x102
 #define C_DIM theme::dim()
 #define C_HINT theme::hint()
 
-// 头像配色(Tab5 orb 语义:青=常态 红=录音 橙=待配对 绿=开心 暗=离线)
-static constexpr uint32_t kFaceAccent = 0x36CFC9;
+// 头像描边配色(录音=红闪 播报=绿闪 未连接=橙常显 其余无边框)
 static constexpr uint32_t kFaceRec = 0xFF453A;
 static constexpr uint32_t kFaceWarn = 0xFF9F0A;
 static constexpr uint32_t kFaceOk = 0x30D158;
-
-// 开心窗(收到完整回答后微笑 1.6s;rx 任务写,LVGL 读)
-static std::atomic<uint32_t> s_happy_until_ms{0};
 
 // RefreshUi 的"上次已显示文本"(LVGL 线程独占;Create 清零——标签重进
 // 是新建的空对象,缓存若残留旧文本会跳过更新)
@@ -341,7 +337,6 @@ static void HandleText(const char* data, size_t len) {
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
         if (text != nullptr) {
             SetReplyText(text);
-            s_happy_until_ms.store(now_ms() + 1600);
             ESP_LOGI(TAG, "reply: %.80s", text);
         }
     } else if (strcmp(type, "notice") == 0) {
@@ -746,9 +741,9 @@ void HermesApp::Create(lv_obj_t* parent) {
     avatar_ = lv_image_create(root_);
     if (avatar_ == nullptr) { fail(); return; }
     lv_image_set_src(avatar_, &img_hermes_avatar);
-    lv_obj_set_pos(avatar_, 70, 22);
+    lv_obj_set_pos(avatar_, 77, 22);
     lv_obj_set_style_border_width(avatar_, 2, 0);
-    lv_obj_set_style_border_color(avatar_, lv_color_hex(kFaceAccent), 0);
+    lv_obj_set_style_border_color(avatar_, lv_color_hex(kFaceWarn), 0);
     lv_obj_set_style_border_opa(avatar_, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(avatar_, 0, 0);
     lv_obj_set_scrollbar_mode(avatar_, LV_SCROLLBAR_MODE_OFF);
@@ -805,33 +800,62 @@ void HermesApp::fail() {
 }
 
 void HermesApp::AnimTick() {
-    // 图片头像动效:set_pos 轻点/轻晃 + 描边状态色与脉冲(禁 set_size)。
-    // 静态变量仅本函数访问,且只在 LVGL 任务运行(单实例)。
+    // 边框语义(用户定稿):录音=红闪 播报=绿闪 未连接=橙常显 其余无边框。
+    // 动效仅 set_pos/样式(border_width 变更走样式刷新,tools 行高亮同款已
+    // 验证);位置没变不重绘。
     if (root_ == nullptr || avatar_ == nullptr) return;
     static int s_phase = 0;
     static int s_last_x = -1, s_last_y = -1;
+    static bool s_border_on = false;
+    static bool s_border_lit = false;   // 闪烁当前亮/灭(含常显=真)
+    static uint32_t s_last_col = 0;
     ++s_phase;
     uint32_t now = now_ms();
     int st = s_state.load();
 
-    // 描边状态色(青=常态 红=录音 橙=待配对 暗=离线 绿=刚答完)
-    uint32_t col = kFaceAccent;
-    if (st == H_RECORDING) col = kFaceRec;
-    else if (st == H_UNPAIRED) col = kFaceWarn;
-    else if (st == H_OFF) col = C_DIM;
-    if (st == H_READY && now < s_happy_until_ms.load()) col = kFaceOk;
-    lv_obj_set_style_border_color(avatar_, lv_color_hex(col), 0);
+    // ── 边框状态 ──
+    bool on;
+    bool blink;
+    uint32_t col = 0;
+    if (st == H_RECORDING) {
+        on = true; blink = true; col = kFaceRec;
+    } else if (st == H_SPEAKING) {
+        on = true; blink = true; col = kFaceOk;
+    } else if (st == H_OFF || st == H_UNPAIRED) {
+        on = true; blink = false; col = kFaceWarn;
+    } else {
+        on = false; blink = false;
+    }
 
-    bool busy = (st == H_RECORDING || st == H_THINKING || st == H_SPEAKING);
-    lv_obj_set_style_border_opa(
-        avatar_, busy ? ((s_phase & 1) ? LV_OPA_70 : LV_OPA_20) : LV_OPA_COVER, 0);
+    if (!on) {
+        if (s_border_on) {
+            lv_obj_set_style_border_width(avatar_, 0, 0);
+            s_border_on = false;
+        }
+    } else {
+        if (!s_border_on) {
+            lv_obj_set_style_border_width(avatar_, 2, 0);
+            s_border_on = true;
+            s_last_col = 0;   // 强制颜色刷新
+        }
+        bool lit = !blink || (s_phase & 1);
+        if (col != s_last_col) {
+            lv_obj_set_style_border_color(avatar_, lv_color_hex(col), 0);
+            s_last_col = col;
+        }
+        if (lit != s_border_lit) {
+            lv_obj_set_style_border_opa(
+                avatar_, lit ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            s_border_lit = lit;
+        }
+    }
 
-    // 说话/录音:上下轻点;思考:左右轻晃;静息:静止(位置没变不动画)
-    int x = 70, y = 22;
+    // ── 动效:说话/录音上下轻点,思考左右轻晃,静息静止 ──
+    int x = 77, y = 22;
     if (st == H_SPEAKING || st == H_RECORDING) {
         y = 22 + (s_phase & 1);
     } else if (st == H_THINKING) {
-        x = 70 + ((s_phase / 2) % 2);
+        x = 77 + ((s_phase / 2) % 2);
     }
     if (x != s_last_x || y != s_last_y) {
         lv_obj_set_pos(avatar_, x, y);
