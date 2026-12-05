@@ -20,7 +20,7 @@ public:
     void Enter();
     void Leave();
     void Destroy();
-    // 0=UP 1=DOWN(选择/录音行上改时长) 2=OK(进入/播放/停止) 5=DOWN长按(删除)
+    // 0=UP 1=DOWN(选择) 2=OK(播放) 5=DOWN长按(删除) 6=双击OK(录音) 7=UP长按(时长)
     void HandleKey(int key);
 
 private:

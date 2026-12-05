@@ -174,6 +174,13 @@ private:
         // UP 长按: APP=退出;主页=切主题
         up->OnLongPress([this]() {
             Application::GetInstance().Schedule([this]() {
+                if (IdeaApp::Get().Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        IdeaApp::Get().HandleKey(7);   // 想法:轮换录音时长
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (HomeScreen::Get().ExitCurrentApp()) {
                     return;   // 回到极简主页(无文件夹概念)
                 }
@@ -267,6 +274,17 @@ private:
                 if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                     HomeScreen::Get().HandleLauncherKey(2);   // 进入选中模式
                     lvgl_port_unlock();
+                }
+            });
+        });
+        // 双击 OK: 想法=录音开始/停止
+        ok->OnDoubleClick([this]() {
+            Application::GetInstance().Schedule([this]() {
+                if (IdeaApp::Get().Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        IdeaApp::Get().HandleKey(6);   // 想法:录音
+                        lvgl_port_unlock();
+                    }
                 }
             });
         });

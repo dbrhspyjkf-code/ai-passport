@@ -86,7 +86,7 @@ struct IdeaEnt {
     char id[20];
     char text[64];
 };
-static IdeaEnt s_ents[9];
+static IdeaEnt s_ents[10];
 static int s_ent_n = 0;
 static char s_status[96];        // 任务侧状态文本(删除/格式提示等)
 static int s_count = -1;
@@ -340,8 +340,12 @@ static void IdeaPlayTask(void* arg) {
     while (!s_play_stop.load() && !s_stop.load()) {
         int n = esp_http_client_read(client, (char*)buf, sizeof(buf));
         if (n < 0) {
-            // IDF6: 读超时=-ESP_ERR_HTTP_EAGAIN(边播边读的节流间隙可出现,
-            // 重试即可);其余(含对端关闭/EOF 映射)按失败记录
+            // IDF6: 读超时=-ESP_ERR_HTTP_EAGAIN(节流间隙,重试);分块/关闭
+            // 收尾也映射 -1——用 is_complete_data_received 区分真失败
+            if (esp_http_client_is_complete_data_received(client)) {
+                failed = false;
+                break;
+            }
             int code = -1, flags = 0;
             esp_http_client_get_and_clear_last_tls_error(client, &code, &flags);
             if (n == -ESP_ERR_HTTP_EAGAIN && eagain_streak++ < 50) {
@@ -377,6 +381,7 @@ static void IdeaPlayTask(void* arg) {
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     free(id);
+    ESP_LOGI(TAG, "play end: failed=%d", (int)failed);
     if (failed) s_failed.store(true);
     s_playing.store(false);
     s_state.store(0);
@@ -477,7 +482,7 @@ static void IdeaFetchTask(void* arg) {
             const cJSON* it = nullptr;
             cJSON_ArrayForEach(it, notes) {
                 total++;
-                if (n >= 9) continue;
+                if (n >= 10) continue;
                 const cJSON* kd = cJSON_GetObjectItem(it, "kind");
                 bool voice = cJSON_IsString(kd) && strcmp(kd->valuestring, "voice") == 0;
                 const cJSON* ct = cJSON_GetObjectItem(it, "ts");
@@ -569,7 +574,7 @@ void IdeaApp::Create(lv_obj_t* parent) {
     if (hint_label_ == nullptr) { fail(); return; }
     lv_obj_set_style_text_font(hint_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(hint_label_, lv_color_hex(C_DIM), 0);
-    lv_label_set_text(hint_label_, "上下选 · OK 播/录 · 长按下 删");
+    lv_label_set_text(hint_label_, "双击OK 录 · OK 播 · 长按下 删");
     lv_obj_align(hint_label_, LV_ALIGN_BOTTOM_MID, 0, -6);
 
     ui_timer_ = lv_timer_create([](lv_timer_t*) { IdeaApp::Get().RefreshUi(); }, 300, nullptr);
@@ -643,23 +648,21 @@ void IdeaApp::RefreshUi() {
         snprintf(s_last_status, sizeof(s_last_status), "%s", status);
     }
 
-    // 行渲染:行 0=录音入口,行 1..=条目(条目拷贝自 ui_mu)
+    // 行渲染:条目(拷贝自 ui_mu)
     int ent_n;
-    IdeaEnt ents[9];
+    IdeaEnt ents[10];
     {
         std::lock_guard<std::mutex> lk(s_ui_mu);
         ent_n = s_ent_n;
         memcpy(ents, s_ents, sizeof(ents));
     }
-    if (sel_ > ent_n) sel_ = ent_n;   // 行 0..ent_n 合法
+    if (sel_ > ent_n - 1) sel_ = ent_n - 1;
 
     char line[96];
     for (int i = 0; i < kMaxRows; i++) {
         if (rows_[i] == nullptr) continue;
-        if (i == 0) {
-            snprintf(line, sizeof(line), "＋ 录音想法 %ds", s_rec_plan.load());
-        } else {
-            int e = i - 1;
+        {
+            int e = i;
             if (e < ent_n) {
                 struct tm tm_info;
                 time_t tt = (time_t)ents[e].ts;
@@ -784,18 +787,27 @@ void IdeaApp::HandleKey(int key) {
     if (!active_ || root_ == nullptr) return;
     int st = s_state.load();
     switch (key) {
-        case 0:   // UP:上一行(行 0 已是顶)
-            if (st == 1 || st == 3) break;   // 录音/播放中不动选择
+        case 0:   // UP:上一条(录音/播放中冻结)
+            if (st == 1 || st == 3) break;
             if (sel_ > 0) sel_--;
             break;
-        case 1:   // DOWN:下一行
+        case 7:   // UP 长按:轮换录音时长
+            if (st != 0) break;
+            {
+                int cur = 0;
+                for (int i = 0; i < kDurN; i++)
+                    if (kDurOpts[i] == s_rec_plan.load()) cur = i;
+                s_rec_plan.store(kDurOpts[(cur + 1) % kDurN]);
+            }
+            break;
+        case 1:   // DOWN:下一条
             if (st == 1 || st == 3) break;
             {
                 std::lock_guard<std::mutex> lk(s_ui_mu);
-                if (sel_ < s_ent_n) sel_++;
+                if (sel_ < s_ent_n - 1) sel_++;
             }
             break;
-        case 2:   // OK:播放中=停止;录音中=停止(上传);行 0=开始录音;语音行=播放
+        case 2:   // OK:播放中=停止;录音中=停止(上传);语音行=播放;文字行=无
             if (st == 3) {
                 s_play_stop.store(true);
                 break;
@@ -805,34 +817,13 @@ void IdeaApp::HandleKey(int key) {
                 break;
             }
             if (st == 2) break;   // 保存中
-            if (sel_ == 0) {
-                if (s_ring == nullptr) {
-                    StartSession();
-                    if (s_ring == nullptr) break;
-                }
-                if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, nullptr) == pdPASS) {
-                    s_rec_alive.store(true);
-                    s_state.store(1);
-                    s_rec_stop.store(false);
-                    s_rec_sec.store(0);
-                    s_failed.store(false);
-                    RingClear();
-                    g_idea_recording.store(true);
-                    Application::GetInstance().GetAudioService().ForceInputActive(true);
-                    auto* codec = Board::GetInstance().GetAudioCodec();
-                    s_saved_in_gain = codec->input_gain();
-                    codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
-                } else {
-                    ESP_LOGE(TAG, "rec task create failed");
-                }
-            } else {
-                // 语音条目:流式播放(wav 可播;webm/mp4 提示不支持)
+            {
                 bool play_ok = false;
                 char idbuf[20];
                 {
                     std::lock_guard<std::mutex> lk(s_ui_mu);
-                    if (sel_ - 1 < s_ent_n) {
-                        const IdeaEnt& e = s_ents[sel_ - 1];
+                    if (sel_ < s_ent_n) {
+                        const IdeaEnt& e = s_ents[sel_];
                         if (e.voice && e.playable) {
                             snprintf(idbuf, sizeof(idbuf), "%s", e.id);
                             play_ok = true;
@@ -854,21 +845,14 @@ void IdeaApp::HandleKey(int key) {
                 }
             }
             break;
-        case 5: { // DOWN 长按:行 0=轮换时长;条目行=删除
-            if (st == 1 || st == 2 || st == 3) break;
-            if (sel_ == 0) {
-                int cur = 0;
-                for (int i = 0; i < kDurN; i++)
-                    if (kDurOpts[i] == s_rec_plan.load()) cur = i;
-                s_rec_plan.store(kDurOpts[(cur + 1) % kDurN]);
-                break;
-            }
+        case 5: { // DOWN 长按:删除选中条目
+            if (st != 0) break;
             char idbuf[20];
             bool del_ok = false;
             {
                 std::lock_guard<std::mutex> lk(s_ui_mu);
-                if (sel_ - 1 < s_ent_n) {
-                    snprintf(idbuf, sizeof(idbuf), "%s", s_ents[sel_ - 1].id);
+                if (sel_ < s_ent_n) {
+                    snprintf(idbuf, sizeof(idbuf), "%s", s_ents[sel_].id);
                     del_ok = true;
                 }
             }
@@ -886,6 +870,33 @@ void IdeaApp::HandleKey(int key) {
             }
             break;
         }
+        case 6:   // 双击 OK:录音开始/停止(任意行;先停播放)
+            if (st == 1) {
+                s_rec_stop.store(true);   // 停止录音(上传)
+                break;
+            }
+            if (st == 3) s_play_stop.store(true);   // 双击时先停试播
+            if (st == 2) break;   // 保存中
+            if (s_ring == nullptr) {
+                StartSession();
+                if (s_ring == nullptr) break;
+            }
+            if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, nullptr) == pdPASS) {
+                s_rec_alive.store(true);
+                s_state.store(1);
+                s_rec_stop.store(false);
+                s_rec_sec.store(0);
+                s_failed.store(false);
+                RingClear();
+                g_idea_recording.store(true);
+                Application::GetInstance().GetAudioService().ForceInputActive(true);
+                auto* codec = Board::GetInstance().GetAudioCodec();
+                s_saved_in_gain = codec->input_gain();
+                codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
+            } else {
+                ESP_LOGE(TAG, "rec task create failed");
+            }
+            break;
         default:
             break;
     }
