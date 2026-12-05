@@ -9,6 +9,10 @@
 #include "esp_log.h"
 
 LV_FONT_DECLARE(font_home_cn_16);
+LV_IMAGE_DECLARE(img_wifi_s1);
+LV_IMAGE_DECLARE(img_wifi_s2);
+LV_IMAGE_DECLARE(img_wifi_s3);
+LV_IMAGE_DECLARE(img_wifi_s4);
 
 #define C_BG theme::bg()
 #define C_FG theme::fg()
@@ -42,21 +46,11 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     lv_label_set_text(title_label_, "语音助手");
     lv_obj_align(title_label_, LV_ALIGN_TOP_MID, 0, 14);
 
-    // 顶行左:WiFi 信号条(4 格阶梯,亮格数随 RSSI);右:电量文本
-    static const int kBarH[4] = {5, 8, 11, 14};
-    for (int i = 0; i < 4; i++) {
-        wifi_bars_[i] = lv_obj_create(root_);
-        if (wifi_bars_[i] == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
-        lv_obj_set_size(wifi_bars_[i], 5, kBarH[i]);
-        lv_obj_set_pos(wifi_bars_[i], 12 + i * 7, 30 - kBarH[i]);
-        lv_obj_set_style_bg_color(wifi_bars_[i], lv_color_hex(C_DIM), 0);
-        lv_obj_set_style_bg_opa(wifi_bars_[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(wifi_bars_[i], 0, 0);
-        lv_obj_set_style_radius(wifi_bars_[i], 1, 0);
-        lv_obj_set_style_pad_all(wifi_bars_[i], 0, 0);
-        lv_obj_set_scrollbar_mode(wifi_bars_[i], LV_SCROLLBAR_MODE_OFF);
-        lv_obj_clear_flag(wifi_bars_[i], LV_OBJ_FLAG_SCROLLABLE);
-    }
+    // 顶行左:WiFi 扇形图标(小智同款,强度换图);右:电量文本
+    wifi_icon_ = lv_image_create(root_);
+    if (wifi_icon_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
+    lv_image_set_src(wifi_icon_, &img_wifi_s4);
+    lv_obj_set_pos(wifi_icon_, 10, 13);
     battery_label_ = lv_label_create(root_);
     if (battery_label_ == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
     lv_obj_set_style_text_font(battery_label_, &font_home_cn_16, 0);
@@ -196,7 +190,7 @@ void HomeScreen::RebuildTheme() {
         lv_obj_delete(root_);
         root_ = nullptr;
         title_label_ = hint_label_ = battery_label_ = nullptr;
-        for (int i = 0; i < 4; i++) wifi_bars_[i] = nullptr;
+        wifi_icon_ = nullptr;
         for (int i = 0; i < kModeCount; i++) rows_[i] = nullptr;
         lvgl_port_unlock();
     }
@@ -208,17 +202,16 @@ void HomeScreen::RebuildTheme() {
 
 void HomeScreen::RefreshStatus(int rssi, int battery, bool charging) {
     if (root_ == nullptr) return;
-    // 信号条亮格:>-55 四格 / -55..-67 三格 / -67..-79 两格 / 其余一格
+    // WiFi 强度换图:>-55 满 / -55..-67 / -67..-79 / 其余最弱
+    static const lv_image_dsc_t* kWifiImgs[4] = {
+        &img_wifi_s1, &img_wifi_s2, &img_wifi_s3, &img_wifi_s4};
     static int s_last_lit = -1;
     int lit = 1;
     if (rssi >= -55) lit = 4;
     else if (rssi >= -67) lit = 3;
     else if (rssi >= -79) lit = 2;
-    if (lit != s_last_lit && wifi_bars_[0] != nullptr) {
-        for (int i = 0; i < 4; i++) {
-            lv_obj_set_style_bg_color(wifi_bars_[i],
-                lv_color_hex(i < lit ? C_FG : C_DIM), 0);
-        }
+    if (lit != s_last_lit && wifi_icon_ != nullptr) {
+        lv_image_set_src(wifi_icon_, kWifiImgs[lit - 1]);
         s_last_lit = lit;
     }
     if (battery_label_ != nullptr) {

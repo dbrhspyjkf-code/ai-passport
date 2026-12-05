@@ -136,14 +136,8 @@ static std::mutex s_ui_mu;
 static char s_user[224];      // "你: …"(不再上屏,仅清屏复位用)
 static char s_reply[448];     // "H: …"(reply.delta 追加)
 
-// ── 底部逐句字幕(跟随 TTS 播报;reply.final 时切句,audio.start 前进) ──
-// 服务端一段回答分多条音频流(实测 stream=1,2,3…),流序≈句序;无逐句
-// 文本协议,以此近似小智的字幕跟读体验
-static uint16_t s_sent_off[9];   // 各句起始偏移,末项=全文长
-static uint8_t s_sent_count = 0;
-static int16_t s_sent_idx = -1;  // 当前句(-1=未开始播报)
-static uint8_t s_stream_count = 0;
-static uint8_t s_last_stream = 0;
+// 底部字幕=reply 全文流式显示(deltas 实时追加)+容器自动滚到底,
+// 播完滞留 5s 清(用户定稿"显示全文滚动"方案)
 static char s_note[96];       // 临时提示(音量/notice/错误)
 static int64_t s_note_until_us = 0;
 static char s_pair_code[16];
@@ -171,42 +165,6 @@ static void SetReplyText(const char* text) {
     std::lock_guard<std::mutex> lk(s_ui_mu);
     snprintf(s_reply, sizeof(s_reply), "%.380s", text);
     s_last_text_us = now_us();
-    // 切句:。!?;\n 分句,上限 8 句;超 90 字节按 UTF-8 边界硬切
-    s_sent_count = 0;
-    int len = (int)strlen(s_reply);
-    int start = 0;
-    while (start < len && s_sent_count < 8) {
-        int end = len;
-        for (int j = start; j < len; ++j) {
-            unsigned char c = s_reply[j];
-            if (c == 0xE3 || c == 0xEF || c == '\n') {
-                // 中文标点(。!?;)UTF-8 首字节或换行:查后续字节
-                if (c == '\n') { end = j + 1; break; }
-                if (j + 2 < len) {
-                    unsigned char c2 = s_reply[j + 1], c3 = s_reply[j + 2];
-                    if (c == 0xE3 && c2 == 0x80 && (c3 == 0x82 || c3 == 0x84 || c3 == 0x91)) { end = j + 3; break; }
-                    if (c == 0xEF && c2 == 0xBC && (c3 == 0x81 || c3 == 0x9F || c3 == 0x9B)) { end = j + 3; break; }
-                }
-            }
-            if (j - start >= 90) {
-                while (j < len && (s_reply[j] & 0xC0) == 0x80) j++;   // 对齐 UTF-8 边界
-                end = j;
-                break;
-            }
-        }
-        s_sent_off[s_sent_count++] = start;
-        start = end;
-    }
-    if (s_sent_count > 0 && start < len && s_sent_count < 8) {
-        s_sent_off[s_sent_count++] = start;
-    }
-    if (s_sent_count > 0) s_sent_off[s_sent_count] = len;
-    // 已有音频流在播(流式 TTS 早于 final):对齐到当前流对应的句
-    if (s_stream_count > 0) {
-        s_sent_idx = (s_sent_count > 0)
-            ? (int16_t)((s_stream_count - 1) < s_sent_count ? (s_stream_count - 1) : s_sent_count - 1)
-            : -1;
-    }
 }
 
 static void AppendReplyText(const char* text) {
@@ -416,17 +374,6 @@ static void HandleText(const char* data, size_t len) {
             s_spk_stream.store((uint8_t)(stream->valueint & 0xFF));
             s_spk_eof.store(false);
             s_spk_active.store(true);
-            // 字幕:新音频流=下一段(≈下一句),前进字幕
-            uint8_t sid = (uint8_t)(stream->valueint & 0xFF);
-            if (sid != s_last_stream) {
-                s_last_stream = sid;
-                if (s_stream_count < 255) s_stream_count++;
-                std::lock_guard<std::mutex> lk(s_ui_mu);
-                if (s_sent_count > 0) {
-                    s_sent_idx = (s_sent_idx < 0) ? 0
-                        : (int16_t)((s_sent_idx + 1) < s_sent_count ? (s_sent_idx + 1) : s_sent_count - 1);
-                }
-            }
             int cur = s_state.load();
             if (cur == H_THINKING || cur == H_READY) s_state.store(H_SPEAKING);
             ESP_LOGI(TAG, "tts start stream=%d", stream->valueint);
@@ -812,13 +759,23 @@ void HermesApp::Create(lv_obj_t* parent) {
 
     chat_label_ = lv_label_create(root_);
     if (chat_label_ == nullptr) { fail(); return; }
-    // 底部字幕条(像小智一样跟随语音;出生即终尺寸,截断加省略号)
-    lv_obj_set_size(chat_label_, 216, 64);
-    lv_label_set_long_mode(chat_label_, LV_LABEL_LONG_DOT);
+    // 底部字幕:滚动容器 + 自动高度标签(全文流式,滚到最新)
+    chat_box_ = lv_obj_create(root_);
+    if (chat_box_ == nullptr) { fail(); return; }
+    lv_obj_set_size(chat_box_, 216, 64);
+    lv_obj_set_pos(chat_box_, 12, 224);
+    lv_obj_set_style_bg_opa(chat_box_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(chat_box_, 0, 0);
+    lv_obj_set_style_pad_all(chat_box_, 0, 0);
+    lv_obj_set_scrollbar_mode(chat_box_, LV_SCROLLBAR_MODE_OFF);
+
+    chat_label_ = lv_label_create(chat_box_);
+    if (chat_label_ == nullptr) { fail(); return; }
+    lv_obj_set_width(chat_label_, 208);   // 出生即最终宽度(渲染大坑)
+    lv_label_set_long_mode(chat_label_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(chat_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(chat_label_, lv_color_hex(C_FG), 0);
     lv_label_set_text(chat_label_, "");
-    lv_obj_align(chat_label_, LV_ALIGN_TOP_LEFT, 12, 224);
 
     pair_label_ = lv_label_create(root_);
     if (pair_label_ == nullptr) { fail(); return; }
@@ -855,6 +812,7 @@ void HermesApp::fail() {
         root_ = nullptr;
     }
     status_label_ = chat_label_ = pair_label_ = hint_label_ = nullptr;
+    chat_box_ = nullptr;
     avatar_ = nullptr;
 }
 
@@ -955,17 +913,13 @@ void HermesApp::RefreshUi() {
             pair_text = s_pair_code;
             snprintf(chat, sizeof(chat), "%s", s_pair_cmd);
         } else {
-            // 底部字幕:跟随播报显示当前句(一段音频流≈一句);播报结束
-            // 5s 后清;思考期(音频未到)不显示——文字与语音同步
+            // 底部字幕:全文流式显示(deltas 实时到→文字实时长),容器滚到
+            // 底=始终看最新;播完滞留 5s 清(小智同款跟读感)
             int st = s_state.load();
-            bool playing = (st == H_SPEAKING);
             bool linger = (st == H_READY && s_last_text_us != 0 &&
                            now - s_last_text_us < 5 * 1000000LL);
-            if ((playing || linger) && s_sent_count > 0 && s_sent_idx >= 0) {
-                int off = s_sent_off[s_sent_idx];
-                int n = s_sent_off[s_sent_idx + 1] - off;
-                if (n > 180) n = 180;
-                snprintf(chat, sizeof(chat), "H: %.*s", n, s_reply + off);
+            if (s_reply[0] != '\0' && (st == H_THINKING || st == H_SPEAKING || linger)) {
+                snprintf(chat, sizeof(chat), "H: %s", s_reply);
             } else {
                 chat[0] = '\0';
             }
@@ -979,6 +933,9 @@ void HermesApp::RefreshUi() {
     if (strcmp(chat, s_last_chat) != 0) {
         lv_label_set_text(chat_label_, chat);
         snprintf(s_last_chat, sizeof(s_last_chat), "%s", chat);
+        if (chat_box_ != nullptr) {
+            lv_obj_scroll_to_y(chat_box_, LV_COORD_MAX, LV_ANIM_OFF);   // 跟最新
+        }
     }
     if (show_pair != s_last_pair) {
         if (show_pair) {
@@ -1071,13 +1028,6 @@ static void StartTalk() {
     if (s_stream_id.load() == 0) s_stream_id.store(1);
     s_mic_seq.store(0);
     s_mic_dur_ms.store(0);
-    {
-        std::lock_guard<std::mutex> lk(s_ui_mu);
-        s_sent_count = 0;
-        s_sent_idx = -1;
-        s_stream_count = 0;
-        s_last_stream = 0;
-    }
     MicFlush();
     s_mic_cancel.store(false);
     s_mic_end.store(false);

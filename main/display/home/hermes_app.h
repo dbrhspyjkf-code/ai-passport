@@ -31,7 +31,8 @@ private:
     bool active_ = false;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* status_label_ = nullptr;
-    lv_obj_t* chat_label_ = nullptr;    // "你: … / H: …"(出生即固定尺寸)
+    lv_obj_t* chat_box_ = nullptr;      // 底部滚动容器(全文跟随语音)
+    lv_obj_t* chat_label_ = nullptr;    // "H: …"(宽度出生即定,高度随文本)
     lv_obj_t* pair_label_ = nullptr;    // 配对码大字(点阵数字)
     lv_obj_t* hint_label_ = nullptr;
     // 头像(hermes.png → RGB565A8 资源)。动效纪律:set_pos/样式色/透明度

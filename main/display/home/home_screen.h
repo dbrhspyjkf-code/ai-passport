@@ -49,7 +49,7 @@ private:
     static const int kModeCount = 2;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* title_label_ = nullptr;
-    lv_obj_t* wifi_bars_[4] = {};     // 信号条(左)
+    lv_obj_t* wifi_icon_ = nullptr;   // WiFi 扇形图标(左)
     lv_obj_t* battery_label_ = nullptr;  // 电量(右)
     lv_obj_t* rows_[kModeCount] = {};
     lv_obj_t* hint_label_ = nullptr;
