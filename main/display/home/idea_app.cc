@@ -66,6 +66,11 @@ static std::mutex s_list_mu;
 static char s_list[1200];
 static bool s_list_dirty = false;
 
+// RefreshUi 上次已显示文本(LVGL 线程独占;Create 清零——标签重进是
+// 新建对象,缓存残留旧文本会跳过更新,hermes 字幕同款坑)
+static char s_last_status[96];
+static char s_last_list[1200];
+
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
 
 // ── 麦克风 tap(AudioInputTask 每读 10ms 调一次) ──
@@ -358,6 +363,9 @@ IdeaApp& IdeaApp::Get() {
 void IdeaApp::Create(lv_obj_t* parent) {
     if (root_ != nullptr) return;
 
+    s_last_status[0] = '\0';
+    s_last_list[0] = '\0';
+
     root_ = lv_obj_create(parent);
     if (root_ == nullptr) return;
     lv_obj_set_size(root_, LV_HOR_RES, LV_VER_RES);
@@ -410,8 +418,6 @@ void IdeaApp::fail() {
 
 void IdeaApp::RefreshUi() {
     if (root_ == nullptr || status_label_ == nullptr) return;
-    static char s_last_status[96] = {0};
-    static char s_last_list[1200] = {0};
 
     char status[96];
     int cnt = s_count.load();
