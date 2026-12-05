@@ -51,6 +51,21 @@ LV_FONT_DECLARE(font_pixel_clock_20);   // 点阵数字(主页时钟同源),配�
 #define C_DIM theme::dim()
 #define C_HINT theme::hint()
 
+// 头像配色(Tab5 orb 语义:青=常态 红=录音 橙=待配对 绿=开心 暗=离线)
+static constexpr uint32_t kFaceAccent = 0x36CFC9;
+static constexpr uint32_t kFaceRec = 0xFF453A;
+static constexpr uint32_t kFaceWarn = 0xFF9F0A;
+static constexpr uint32_t kFaceOk = 0x30D158;
+
+// 开心窗(收到完整回答后微笑 1.6s;rx 任务写,LVGL 读)
+static std::atomic<uint32_t> s_happy_until_ms{0};
+
+// RefreshUi 的"上次已显示文本"(LVGL 线程独占;Create 清零——标签重进
+// 是新建的空对象,缓存若残留旧文本会跳过更新)
+static char s_last_status[96];
+static char s_last_chat[768];
+static bool s_last_pair = false;
+
 static constexpr const char* kDefaultUrl = "ws://192.168.1.200:8765/gadget";
 static constexpr const char* kDeviceName = "AI Passport";
 static constexpr const char* kFirmware = "1.0.0";
@@ -309,6 +324,7 @@ static void HandleText(const char* data, size_t len) {
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
         if (text != nullptr) {
             SetReplyText(text);
+            s_happy_until_ms.store(now_ms() + 1600);
             ESP_LOGI(TAG, "reply: %.80s", text);
         }
     } else if (strcmp(type, "notice") == 0) {
@@ -688,6 +704,10 @@ HermesApp& HermesApp::Get() {
 void HermesApp::Create(lv_obj_t* parent) {
     if (root_ != nullptr) return;
 
+    s_last_status[0] = '\0';
+    s_last_chat[0] = '\0';
+    s_last_pair = false;
+
     root_ = lv_obj_create(parent);
     if (root_ == nullptr) return;   // 堆见底:失败回退,Enter 判空
     lv_obj_set_size(root_, LV_HOR_RES, LV_VER_RES);
@@ -703,7 +723,59 @@ void HermesApp::Create(lv_obj_t* parent) {
     lv_obj_set_style_text_font(status_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_hex(C_FG), 0);
     lv_label_set_text(status_label_, "Hermes");
-    lv_obj_align(status_label_, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_align(status_label_, LV_ALIGN_TOP_MID, 0, 8);
+
+    // ── 动画头像(Tab5 orb 脸;全部出生即终尺寸,动效只动位置/显隐/色) ──
+    orb_ring_ = lv_obj_create(root_);
+    if (orb_ring_ == nullptr) { fail(); return; }
+    lv_obj_set_size(orb_ring_, 68, 68);
+    lv_obj_set_pos(orb_ring_, 86, 26);
+    lv_obj_set_style_radius(orb_ring_, 34, 0);
+    lv_obj_set_style_bg_opa(orb_ring_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(orb_ring_, 3, 0);
+    lv_obj_set_style_border_color(orb_ring_, lv_color_hex(kFaceAccent), 0);
+    lv_obj_set_style_border_opa(orb_ring_, LV_OPA_30, 0);
+    lv_obj_set_style_pad_all(orb_ring_, 0, 0);
+    lv_obj_set_scrollbar_mode(orb_ring_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(orb_ring_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(orb_ring_, LV_OBJ_FLAG_CLICKABLE);
+
+    orb_ = lv_obj_create(root_);
+    if (orb_ == nullptr) { fail(); return; }
+    lv_obj_set_size(orb_, 56, 56);
+    lv_obj_set_pos(orb_, 92, 32);
+    lv_obj_set_style_radius(orb_, 28, 0);
+    lv_obj_set_style_bg_color(orb_, lv_color_hex(0x10263A), 0);
+    lv_obj_set_style_bg_opa(orb_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(orb_, 2, 0);
+    lv_obj_set_style_border_color(orb_, lv_color_hex(kFaceAccent), 0);
+    lv_obj_set_style_pad_all(orb_, 0, 0);
+    lv_obj_set_scrollbar_mode(orb_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(orb_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(orb_, LV_OBJ_FLAG_CLICKABLE);
+
+    auto mk_part = [this](lv_obj_t*& part, lv_obj_t* parent, int w, int h, int x, int y, int r) {
+        part = lv_obj_create(parent);
+        if (part == nullptr) { fail(); return false; }
+        lv_obj_set_size(part, w, h);
+        lv_obj_set_pos(part, x, y);
+        lv_obj_set_style_radius(part, r, 0);
+        lv_obj_set_style_bg_color(part, lv_color_hex(kFaceAccent), 0);
+        lv_obj_set_style_bg_opa(part, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(part, 0, 0);
+        lv_obj_set_style_pad_all(part, 0, 0);
+        lv_obj_set_scrollbar_mode(part, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_clear_flag(part, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(part, LV_OBJ_FLAG_CLICKABLE);
+        return true;
+    };
+    if (!mk_part(eye_l_, orb_, 6, 9, 16, 17, 3)) return;
+    if (!mk_part(eye_r_, orb_, 6, 9, 34, 17, 3)) return;
+    if (!mk_part(mouth_, orb_, 16, 5, 20, 37, 2)) return;
+    if (!mk_part(mouth_open_, orb_, 12, 10, 22, 32, 4)) return;
+    if (!mk_part(mouth_smile_, orb_, 24, 8, 16, 34, 4)) return;
+    lv_obj_add_flag(mouth_open_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(mouth_smile_, LV_OBJ_FLAG_HIDDEN);
 
     chat_label_ = lv_label_create(root_);
     if (chat_label_ == nullptr) { fail(); return; }
@@ -712,14 +784,14 @@ void HermesApp::Create(lv_obj_t* parent) {
     lv_obj_set_style_text_font(chat_label_, &font_home_cn_16, 0);
     lv_obj_set_style_text_color(chat_label_, lv_color_hex(C_FG), 0);
     lv_label_set_text(chat_label_, "");
-    lv_obj_align(chat_label_, LV_ALIGN_TOP_LEFT, 12, 44);
+    lv_obj_align(chat_label_, LV_ALIGN_TOP_LEFT, 12, 104);
 
     pair_label_ = lv_label_create(root_);
     if (pair_label_ == nullptr) { fail(); return; }
     lv_obj_set_style_text_font(pair_label_, &font_pixel_clock_20, 0);
     lv_obj_set_style_text_color(pair_label_, lv_color_hex(C_FG), 0);
     lv_label_set_text(pair_label_, "");
-    lv_obj_align(pair_label_, LV_ALIGN_TOP_MID, 0, 96);
+    lv_obj_align(pair_label_, LV_ALIGN_TOP_MID, 0, 150);
     lv_obj_add_flag(pair_label_, LV_OBJ_FLAG_HIDDEN);
 
     hint_label_ = lv_label_create(root_);
@@ -729,8 +801,11 @@ void HermesApp::Create(lv_obj_t* parent) {
     lv_label_set_text(hint_label_, "OK 说话 · 上下音量 · 长按退出");
     lv_obj_align(hint_label_, LV_ALIGN_BOTTOM_MID, 0, -6);
 
-    // UI 轮询定时器(会话状态→文本,rx 任务不直接碰 LVGL)
-    ui_timer_ = lv_timer_create([](lv_timer_t*) { HermesApp::Get().RefreshUi(); }, 300, nullptr);
+    // UI 轮询定时器(150ms:状态文本 + 头像动画;rx 任务不直接碰 LVGL)
+    ui_timer_ = lv_timer_create([](lv_timer_t*) {
+        HermesApp::Get().RefreshUi();
+        HermesApp::Get().AnimTick();
+    }, 150, nullptr);
     lv_timer_pause(ui_timer_);
 
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
@@ -746,13 +821,87 @@ void HermesApp::fail() {
         root_ = nullptr;
     }
     status_label_ = chat_label_ = pair_label_ = hint_label_ = nullptr;
+    orb_ring_ = orb_ = eye_l_ = eye_r_ = nullptr;
+    mouth_ = mouth_open_ = mouth_smile_ = nullptr;
+}
+
+void HermesApp::AnimTick() {
+    // C3 纪律:仅 set_pos / 显隐 / 样式色与透明度(set_size 不渲染)。
+    // 静态变量仅本函数访问,且只在 LVGL 任务运行(单实例)。
+    if (root_ == nullptr || orb_ == nullptr) return;
+    static uint32_t s_next_blink_ms = 0;
+    static uint32_t s_blink_until_ms = 0;
+    static int s_phase = 0;
+    ++s_phase;
+    uint32_t now = now_ms();
+    int st = s_state.load();
+
+    // ── 状态色(Tab5 语义) ──
+    uint32_t col = kFaceAccent;
+    if (st == H_RECORDING) col = kFaceRec;
+    else if (st == H_UNPAIRED) col = kFaceWarn;
+    else if (st == H_OFF) col = C_DIM;
+    if (st == H_READY && now < s_happy_until_ms.load()) col = kFaceOk;
+    lv_color_t c = lv_color_hex(col);
+    lv_obj_set_style_border_color(orb_, c, 0);
+    lv_obj_set_style_border_color(orb_ring_, c, 0);
+    lv_obj_set_style_bg_color(eye_l_, c, 0);
+    lv_obj_set_style_bg_color(eye_r_, c, 0);
+    lv_obj_set_style_bg_color(mouth_, c, 0);
+    lv_obj_set_style_bg_color(mouth_open_, c, 0);
+    lv_obj_set_style_bg_color(mouth_smile_, c, 0);
+
+    // ── 呼吸环:活跃态脉冲,静息低透明 ──
+    bool busy = (st == H_RECORDING || st == H_THINKING || st == H_SPEAKING);
+    lv_obj_set_style_border_opa(
+        orb_ring_, busy ? ((s_phase & 1) ? LV_OPA_70 : LV_OPA_20) : LV_OPA_30, 0);
+
+    // ── 眼睛:眨眼(静息态)/思考游移/录音微抬 ──
+    if (s_next_blink_ms == 0) s_next_blink_ms = now + 2000;
+    if (!busy) {
+        if (now >= s_next_blink_ms) {
+            s_blink_until_ms = now + 140;
+            s_next_blink_ms = now + 2200 + (esp_random() % 2200);
+        }
+    } else {
+        s_blink_until_ms = 0;
+    }
+    bool blink_now = (!busy && s_blink_until_ms != 0 && now < s_blink_until_ms);
+    int ex = 16, ey = 17;
+    if (st == H_RECORDING) ey = 14;
+    if (st == H_THINKING) {
+        int p = (s_phase / 2) % 3;   // ~900ms 一轮
+        ex = 16 + (p == 0 ? -3 : (p == 1 ? 3 : 0));
+    }
+    lv_obj_set_pos(eye_l_, ex, ey);
+    lv_obj_set_pos(eye_r_, ex + 18, ey);
+    if (blink_now) {
+        lv_obj_add_flag(eye_l_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(eye_r_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_clear_flag(eye_l_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(eye_r_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // ── 嘴:说话/录音开合,答毕微笑,其余小嘴 ──
+    bool m_small = true, m_open = false, m_smile = false;
+    if (st == H_SPEAKING || st == H_RECORDING) {
+        m_small = (s_phase & 1);
+        m_open = !m_small;
+    } else if (st == H_READY && now < s_happy_until_ms.load()) {
+        m_small = false;
+        m_smile = true;
+    }
+    if (m_small) lv_obj_clear_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
+    if (m_open) lv_obj_clear_flag(mouth_open_, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(mouth_open_, LV_OBJ_FLAG_HIDDEN);
+    if (m_smile) lv_obj_clear_flag(mouth_smile_, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(mouth_smile_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void HermesApp::RefreshUi() {
     if (root_ == nullptr || status_label_ == nullptr) return;
-    static char s_last_status[96] = {0};
-    static char s_last_chat[768] = {0};
-    static bool s_last_pair = false;
 
     char status[96];
     char chat[768];
