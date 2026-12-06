@@ -37,6 +37,7 @@ public:
 
     virtual void SetOutputVolume(int volume) override;
     virtual void EnableInput(bool enable) override;
+    void ReopenInput() override;
     virtual void EnableOutput(bool enable) override;
 };
 

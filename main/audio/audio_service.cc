@@ -241,6 +241,10 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+        // RX DMA 僵死救援(53f96a4 同款,menu-home v8):dev 被 xiaozhi 对话/
+        // 播放保活期间输入闲置 15s+ 会死,plain EnableInput 只翻标志救不回,
+        // 必须重开通道才有新数据(想法/Hermes/小智录音全走这里)
+        codec_->ReopenInput();
         codec_->EnableInput(true);
     }
 

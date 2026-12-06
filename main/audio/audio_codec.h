@@ -32,6 +32,10 @@ public:
     virtual void SetOutputVolume(int volume);
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
+    // 强制重开输入通道(53f96a4 同款):RX DMA 僵死(输入闲置 15s+ 后)时
+    // EnableInput 只翻标志救不回,必须整体重开 esp_codec_dev 才有新数据。
+    // 默认空实现,仅支持重开的 codec 覆写。
+    virtual void ReopenInput() {}
     virtual void EnableOutput(bool enable);
 
     virtual void OutputData(std::vector<int16_t>& data);

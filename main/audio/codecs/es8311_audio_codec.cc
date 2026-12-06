@@ -178,6 +178,20 @@ void Es8311AudioCodec::SetOutputVolume(int volume) {
     AudioCodec::SetOutputVolume(volume);
 }
 
+// ReopenInput(53f96a4 同款,menu-home v8):输入闲置 15s+ 后 RX DMA 僵死,
+// 每次读 15s 超时无数据,EnableInput 只翻标志救不回——整体 close+delete
+// esp_codec_dev 再重建,I2S 数据接口重走 disable/enable=全新 RX DMA。
+void Es8311AudioCodec::ReopenInput() {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (dev_ != nullptr) {
+        esp_codec_dev_close(dev_);
+        esp_codec_dev_delete(dev_);
+        dev_ = nullptr;
+        UpdateDeviceState();   // input/output 任一启用即重建(全新 RX DMA)
+        ESP_LOGI(TAG, "input channel reopened (fresh RX DMA)");
+    }
+}
+
 void Es8311AudioCodec::EnableInput(bool enable) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
     if (codec_if_ == nullptr) {
