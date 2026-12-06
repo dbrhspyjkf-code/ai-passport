@@ -1504,18 +1504,13 @@ void Application::ServiceProtocolRestore() {
     if (HermesApp::Get().SessionRunning() || IdeaApp::Get().TasksAlive()) return;
     protocol_restore_pending_.store(false);
     IdeaApp::Get().ReleaseSessionMemory();   // 8K 录音环:会话结束即还
-    // 趁协议还没重建(堆相对干净)先拿解码器这块大的。连不上不在这里重试:
-    // 每次重连都是主任务同步等待,网络不通时会卡住按键——交给对话入口
-    // ConnectProtocolForChat 按需处理。
-    audio_service_.PrecreateDecoder();
-    if (protocol_ == nullptr) {
-        if (protocol_release_pending_.load()) {
-            // 拆除请求还没执行(同为主任务,理论上不会):留到下一秒
-            protocol_restore_pending_.store(true);
-            return;
-        }
-        InitializeProtocol();
-    }
+    // 2026-12-06 起退出语音 APP 不再主动重连小智协议(原"分时共存"设计:
+    // 退出即恢复 MQTT+TLS ≈13K)。实测它成了纯浪费的拆建 churn:想法→退出
+    // →(小智重连)→秒进 Hermes 的窗口里两轮拆建叠加,堆探底 468B,WiFi
+    // TX 内部分配静默失败→语音上行全灭。小智对话入口 ConnectProtocolForChat
+    // 本就懒重建(解码器预热+碎片让位+兜底重启齐全),不需要退出时预热;
+    // Opus 解码器 56ae3da 起常驻也无需这里补。退出后 protocol_ 保持 null,
+    // 直到用户真的打开小智。
 }
 
 void Application::MakeRoomForHandshake() {

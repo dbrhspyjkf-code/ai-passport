@@ -1453,9 +1453,10 @@ void IdeaApp::StopSession() {
     s_stop.store(true);
     s_rec_stop.store(true);
     s_state.store(0);
-    // 预热解码器 + 重建小智协议交给 Application 的 1Hz 恢复服务:它等本 APP
-    // 的任务退净、录音环归还后再动手。以前挂在这里的是本 APP 的 LVGL 定时器,
-    // 而 Destroy 的下一行就把它删了——协议从此永不重建,小智打不开
+    // 退出收尾交给 Application 的 1Hz 服务:它等本 APP 的任务退净、归还
+    // 录音环。2026-12-06 起退出不再重连小智协议(小智入口懒重建)——避免
+    // 拆建 churn 把堆打到谷底。以前挂在这里的是本 APP 的 LVGL 定时器,
+    // 而 Destroy 的下一行就把它删了——收尾从此丢失。
     Application::GetInstance().RequestProtocolRestore();
 }
 

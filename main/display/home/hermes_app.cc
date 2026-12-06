@@ -1186,8 +1186,9 @@ void HermesApp::StopSession() {
     s_spk_active.store(false);
     s_state.store(H_OFF);
 
-    // 退出收尾:预热解码器 + 重建小智协议交给 Application 的 1Hz 恢复服务
-    // (RequestProtocolRestore):它等本 APP 的任务退净、环释放后再动手。
+    // 退出收尾交给 Application 的 1Hz 服务(RequestProtocolRestore):
+    // 它等本 APP 的任务退净、释放录音环后收尾。2026-12-06 起退出不再重连
+    // 小智协议(小智入口懒重建)——避免拆建 churn 把堆打到谷底。
     // Destroy 不等待(LVGL 锁内等待会饿死 taskLVGL);也不在本 APP 挂
     // LVGL 定时器——Destroy 会清本 APP 的定时器,想法就是这么把恢复弄丢的。
     Application::GetInstance().RequestProtocolRestore();
