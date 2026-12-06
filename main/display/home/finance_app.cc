@@ -163,8 +163,7 @@ void FinanceApp::Create(lv_obj_t* parent, const lv_font_t* list_font) {
     lv_obj_set_style_bg_color(list_box_, lv_color_hex(C_BG), 0);
     lv_obj_set_style_border_width(list_box_, 0, 0);
     lv_obj_set_style_pad_all(list_box_, 4, 0);
-    lv_obj_set_flex_flow(list_box_, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(list_box_, 6, 0);
+    // 行为绝对定位(见 RebuildList),不用 flex
     lv_obj_set_scrollbar_mode(list_box_, LV_SCROLLBAR_MODE_OFF);
     lv_obj_remove_flag(list_box_, LV_OBJ_FLAG_SCROLL_ELASTIC);
     lv_obj_align(list_box_, LV_ALIGN_TOP_MID, 0, 44);
@@ -217,44 +216,35 @@ void FinanceApp::RebuildList() {
             truncated = true;   // 堆太低:画出多少算多少,不跟小智抢内存
             break;
         }
-        // 双行卡片(flex 排版):第一行名称;第二行价格+涨跌
-        lv_obj_t* row = lv_obj_create(list_box_);
-        if (row == nullptr) { truncated = true; break; }
-        lv_obj_set_size(row, LV_HOR_RES - 16, 24);
-        lv_obj_set_style_pad_all(row, 0, 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(row, 0, 0);
-        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_color(row, lv_color_hex(C_HINT), 0);
-        lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
-        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t* name = lv_label_create(row);
+        // 行减重(2026-12-12):不再每行建容器对象(flex 卡片),3 个 label
+        // 直接绝对定位在列表里——15 行省 ~15 个对象 + ~3K 小块,少把最大
+        // 连续块切碎(小智 TLS 写缓冲要一整块 4.4KB)。行距 30px。
+        const int32_t y = built * 30 + 2;
+        lv_obj_t* name = lv_label_create(list_box_);
         if (name == nullptr) { truncated = true; break; }
         lv_obj_set_style_text_font(name, list_font_, 0);
         lv_obj_set_style_text_color(name, lv_color_hex(C_FG), 0);
         lv_label_set_text(name, it.name.c_str());
         lv_obj_set_width(name, 104);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_pos(name, 4, y);
 
-        lv_obj_t* val = lv_label_create(row);
+        lv_obj_t* val = lv_label_create(list_box_);
         if (val == nullptr) { truncated = true; break; }
         lv_obj_set_style_text_font(val, list_font_, 0);
         lv_obj_set_style_text_color(val, lv_color_hex(C_FG), 0);
         lv_label_set_text(val, it.value.c_str());
-        lv_obj_align(val, LV_ALIGN_RIGHT_MID, -64, 0);
+        lv_obj_align(val, LV_ALIGN_TOP_RIGHT, -68, y);
 
         char pctbuf[16];
         snprintf(pctbuf, sizeof(pctbuf), "%+.2f%%", it.pct);
-        lv_obj_t* pct = lv_label_create(row);
+        lv_obj_t* pct = lv_label_create(list_box_);
         if (pct == nullptr) { truncated = true; break; }
         lv_obj_set_style_text_font(pct, list_font_, 0);
         lv_obj_set_style_text_color(pct, lv_color_hex(
             it.pct > 0 ? C_UP : (it.pct < 0 ? C_DOWN : C_DIM)), 0);
         lv_label_set_text(pct, pctbuf);
-        lv_obj_align(pct, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_align(pct, LV_ALIGN_TOP_RIGHT, -4, y);
         ++built;
     }
     if (keep != nullptr) heap_caps_free(keep);

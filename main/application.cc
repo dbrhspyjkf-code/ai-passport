@@ -386,7 +386,17 @@ void Application::HandleActivationDoneEvent() {
 
     if (!has_error) {
         Schedule([this]() {
-            // Play the success sound to indicate the device is ready
+            // 开机音是 48k ogg:要重建 48k 解码器+重采样器(每笔几 KB 的
+            // new),正好撞上 MQTT/主页同刻初始化——堆临界时这一脚会把
+            // 启动踹崩(operator new 抛 bad_alloc=abort,2026-12-06 又见
+            // 一次,老开机竞态)。堆不宽裕就不放音,直接待机。
+            if (heap_caps_get_free_size(MALLOC_CAP_DEFAULT) < 25000 ||
+                heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) < 12000) {
+                ESP_LOGW(TAG, "skip boot chime on tight heap (free=%u largest=%u)",
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+                return;
+            }
             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
         });
     }

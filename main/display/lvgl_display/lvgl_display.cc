@@ -260,16 +260,16 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
             s_poller_configured = true;
         }
         bool now_idle = (app.GetDeviceState() == kDeviceStateIdle);
-        // 诊断:堆完整性周期校验(冻结排查;check 自带错误打印)
-        {
-            static int s_diag = 0;
-            if (++s_diag % 15 == 0) {
-                bool ok = heap_caps_check_integrity_all(true);
-                ESP_LOGI("lvgl", "diag#%d heap_ok=%d free=%u largest=%u", s_diag, (int)ok,
-                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
-                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-            }
+        // 息屏联动:黑屏期间主页没人看,轮询整停(释放 5K 栈,整夜不再有
+        // HTTP churn=碎片化+耗电);唤醒沿立即补刷一轮
+        static bool s_prev_screen_off = false;
+        bool screen_off = IdleDim::Get().ScreenOff();
+        bool woke = s_prev_screen_off && !screen_off;
+        s_prev_screen_off = screen_off;
+        if (woke) {
+            Poller::Get().RequestRefresh();   // 亮屏即刷新,数据不显旧
         }
+
         // 闲置 2 分钟自动降亮度(1Hz 推进;按键按下会立即唤醒)
         IdleDim::Get().Tick();
         bool player_on = PlayerApp::Get().Active();
@@ -279,7 +279,7 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         bool voice_app_on = HermesApp::Get().Active() || IdeaApp::Get().Active();
         bool quiet_app_on = TetrisApp::Get().Active() || AnswerApp::Get().Active();
         auto& poller = Poller::Get();
-        if (!now_idle || player_on || radio_on || voice_app_on) {
+        if (!now_idle || screen_off || player_on || radio_on || voice_app_on) {
             poller.Stop();
         } else if (quiet_app_on) {
             poller.Start();   // Stop 后可能处于停止态,先确保任务在(幂等)

@@ -23,6 +23,9 @@ public:
     // 当前已闲置毫秒数(Hermes 深度省电判断用)。
     uint32_t idle_ms() const;
 
+    // 是否已息屏(阶段 2)。息屏时主页没人看,后台轮询整段停掉省网络+堆。
+    bool ScreenOff() const { return screen_off_.load(); }
+
     // 1Hz 调用(UpdateStatusBar 内):推进闲置计时,到点降亮度。
     void Tick();
 
