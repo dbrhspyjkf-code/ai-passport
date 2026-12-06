@@ -7,6 +7,8 @@
 #include "idea_app.h"
 #include "theme.h"
 #include "application.h"
+#include "board.h"
+#include "display.h"
 #include "lunar_calendar.h"
 #include "media_app.h"
 #include "player_app.h"
@@ -386,6 +388,10 @@ void HomeScreen::EnterXiaozhiChat() {
         HermesApp::Get().Destroy();
     }
     auto& app = Application::GetInstance();
+    // 重建让位(menu-home v7):想法/Hermes 会话的栈churn把堆切碎后,
+    // MQTT TLS 重建要 8K 连续块(PSA 验签+4437B 写缓冲,实测 -141/alloc
+    // failed)——先清字形缓存腾块
+    Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     app.ReinitProtocolForRadio();   // 内部 Schedule:protocol_ 空则重建
     app.Schedule([&app]() {
         app.ToggleChatState();      // 同队列后执行 → 协议必已就绪

@@ -640,6 +640,7 @@ static void IdeaDelTask(void* arg) {
 
 // ── 列表拉取任务 ──
 static void IdeaFetchTask(void* arg) {
+    bool pi_only = (arg != nullptr);   // 6144 档:栈不足以做 ECS 直连 TLS 回退
     s_fetching.store(true);
     if (!TokenReady()) {
         std::lock_guard<std::mutex> lk(s_ui_mu);
@@ -699,7 +700,7 @@ static void IdeaFetchTask(void* arg) {
         return status;
     };
     int status = http_get("http://192.168.1.200:8766/api/idea/notes?limit=20", nullptr);
-    if (status != 200) {
+    if (status != 200 && !pi_only) {
         std::string ecs = std::string(kIdeaBase) + "/v1/notes?limit=20";
         status = http_get(ecs.c_str(), kIdeaCACert);
     }
@@ -1019,7 +1020,14 @@ void IdeaApp::RefreshUi() {
     if (s_need_fetch.exchange(false)) {
         if (!s_fetching.load() && st != 1 && st != 2 && st != 3) {
             s_fetching.store(true);
-            if (xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) != pdPASS) {
+            // 栈档自适应(34f9743 同款,menu-home v7):解码器常驻后 largest
+            // 常年 7-10K,8192 栈会建不出来=列表永远"拉取中"。Pi 明文
+            // 主路径 6144 足够(跳过 ECS 直连回退的 TLS)
+            bool full_stack = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) >= 8192;
+            bool ok = full_stack
+                ? xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) == pdPASS
+                : xTaskCreate(IdeaFetchTask, "idea_fetch", 6144, (void*)1, 1, nullptr) == pdPASS;
+            if (!ok) {
                 s_fetching.store(false);
                 s_need_fetch.store(true);
             }
@@ -1239,10 +1247,11 @@ void IdeaApp::StartRecording() {
     }
     TaskHandle_t rec_th = nullptr;
     if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
-        ESP_LOGW(TAG, "rec create fail (largest=%u), retry 300ms",
+        ESP_LOGW(TAG, "rec create fail (largest=%u), retry 6144/300ms",
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
         vTaskDelay(pdMS_TO_TICKS(300));
-        if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
+        // 重试降档 6144(Pi 上传明文,无需 8192;56ae3da 同款)
+        if (xTaskCreate(IdeaRecTask, "idea_rec", 6144, nullptr, 2, &rec_th) != pdPASS) {
             ESP_LOGE(TAG, "rec create fail x2");
             return;
         }
@@ -1275,6 +1284,8 @@ void IdeaApp::StopSession() {
         if (s_rec_alive.load() || s_play_alive.load() || s_del_alive.load()) return;
         lv_timer_delete(t);
         app.restore_timer_ = nullptr;
+        // 重建让位(v7):清字形缓存给小智协议 TLS 8K 连续块
+        Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
         Application::GetInstance().GetAudioService().PrecreateDecoder();
         Application::GetInstance().ReinitProtocolForRadio();
         ESP_LOGI(TAG, "protocol restored");
@@ -1396,10 +1407,10 @@ void IdeaApp::HandleKey(int key) {
                     ESP_LOGI(TAG, "play start: id=%s dur=%ds", pa->id, pa->dur_s);
                     TaskHandle_t th = nullptr;
                     if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, pa, 1, &th) != pdPASS) {
-                        ESP_LOGW(TAG, "play create fail (largest=%u), retry 300ms",
+                        ESP_LOGW(TAG, "play create fail (largest=%u), retry 6144/300ms",
                                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
                         vTaskDelay(pdMS_TO_TICKS(300));
-                        if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, pa, 1, &th) != pdPASS) {
+                        if (xTaskCreate(IdeaPlayTask, "idea_play", 6144, pa, 1, &th) != pdPASS) {
                             ESP_LOGE(TAG, "play create fail x2");
                             free(pa);
                             s_play_alive.store(false);

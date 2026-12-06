@@ -1076,6 +1076,8 @@ void HermesApp::StopSession() {
         if (s_running.load()) return;   // 任务收尾中(net 任务最多 Connect 超时 10s)
         lv_timer_delete(t);
         app.restore_timer_ = nullptr;
+        // 重建让位(v7):清字形缓存给小智协议 TLS 8K 连续块
+        Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
         Application::GetInstance().GetAudioService().PrecreateDecoder();
         Application::GetInstance().ReinitProtocolForRadio();
         ESP_LOGI(TAG, "protocol restored for xiaozhi");
