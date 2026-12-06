@@ -627,41 +627,59 @@ static void HermesSpkTask(void* arg) {
     vTaskDelete(nullptr);
 }
 
+// 双环分配(可重入):阶梯 8192→4096→2048,各档按大小留余量(任务栈+
+// WS 缓冲)。退出→快速重进的窗口里协议还没拆完/接口任务还没退净,堆正处
+// 谷底,一次分配失败很常见——失败不致命,调用方每轮重试,堆回来环就回来。
+static bool EnsureHermesRings() {
+    for (int cap : {kMicRingCap, 4096, 2048}) {
+        if (s_mic_ring != nullptr) break;
+        int reserve = cap >= 8192 ? 10240 : (cap >= 4096 ? 8192 : 6144);
+        int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+        if (free_now - cap < reserve) continue;
+        s_mic_ring = (uint8_t*)malloc(cap);
+        if (s_mic_ring != nullptr) {
+            s_mic_ring_cap = cap;
+            ESP_LOGI(TAG, "mic ring %dB", cap);
+        }
+    }
+    for (int cap : {kSpkRingCap, 4096, 2048}) {
+        if (s_spk_ring != nullptr) break;
+        int reserve = cap >= 8192 ? 10240 : (cap >= 4096 ? 8192 : 6144);
+        int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+        if (free_now - cap < reserve) continue;
+        s_spk_ring = (uint8_t*)malloc(cap);
+        if (s_spk_ring != nullptr) {
+            s_spk_ring_cap = cap;
+            ESP_LOGI(TAG, "spk ring %dB", cap);
+        }
+    }
+    return s_mic_ring != nullptr && s_spk_ring != nullptr;
+}
+
 // ── 网络任务:连接/握手/心跳/上行 ──
 static void HermesNetTask(void* arg) {
     uint32_t backoff_ms = 2000;
     ESP_LOGI(TAG, "net task started -> %s", s_server_url.c_str());
 
     // 环在本任务分配/释放(生命周期单一);等协议真的拆完再分配大块——
-    // ResetProtocol 是投递到主任务的,不是同步的。以前固定等 600ms 靠猜,
-    // 猜早了环分不到,就是"内存不足,语音不可用"。不能放 StartSession:
+    // ResetProtocol 是投递到主任务的,不是同步的。不能放 StartSession:
     // 它在 LVGL 锁内调用,vTaskDelay 会冻屏。
     for (int w = 0; w < 60 && !s_stop.load() &&
                      !Application::GetInstance().ProtocolReleased();
          ++w) {
         vTaskDelay(pdMS_TO_TICKS(50));   // 通常几十 ms 拆完;最多等 3s
     }
-    for (int cap : {kMicRingCap, 4096}) {
-        if (s_mic_ring != nullptr) break;
-        int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        if (free_now - cap < 10240) continue;
-        s_mic_ring = (uint8_t*)malloc(cap);
-        if (s_mic_ring != nullptr) s_mic_ring_cap = cap;
+    uint32_t last_ring_try = 0;
+    bool ring_noted = false;
+    if (!EnsureHermesRings()) {
+        SetNote("内存不足,语音不可用", 5);
+        ring_noted = true;
     }
-    for (int cap : {kSpkRingCap, 4096}) {
-        if (s_spk_ring != nullptr) break;
-        int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        if (free_now - cap < 10240) continue;
-        s_spk_ring = (uint8_t*)malloc(cap);
-        if (s_spk_ring != nullptr) s_spk_ring_cap = cap;
-    }
-    ESP_LOGI(TAG, "rings: mic=%d spk=%d (free=%u largest=%u)",
-             s_mic_ring != nullptr, s_spk_ring != nullptr,
+    ESP_LOGI(TAG, "rings: mic=%d(%uB) spk=%d(%uB) (free=%u largest=%u)",
+             s_mic_ring != nullptr, (unsigned)s_mic_ring_cap,
+             s_spk_ring != nullptr, (unsigned)s_spk_ring_cap,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-    if (s_mic_ring == nullptr || s_spk_ring == nullptr) {
-        SetNote("内存不足,语音不可用", 5);
-    }
 
     const char* urls[2] = {s_server_url.c_str(), kFallbackUrl};
     int url_idx = 0;
@@ -670,6 +688,22 @@ static void HermesNetTask(void* arg) {
         urls[1] = kDefaultUrl;
     }
     while (!s_stop.load()) {
+        // 每轮重试补环:协议拆除/接口任务退净/轮询任务退出都会还堆,
+        // 回来就补上(进入会话头几秒堆在谷底,一次失败很常见)
+        if ((s_mic_ring == nullptr || s_spk_ring == nullptr) &&
+            now_ms() - last_ring_try > 1000) {
+            last_ring_try = now_ms();
+            if (EnsureHermesRings()) {
+                ESP_LOGI(TAG, "rings recovered: mic=%u spk=%u (free=%u largest=%u)",
+                         (unsigned)s_mic_ring_cap, (unsigned)s_spk_ring_cap,
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+                if (ring_noted) {
+                    SetNote("语音已可用", 2);
+                    ring_noted = false;
+                }
+            }
+        }
         s_state.store(H_CONNECTING);
         std::unique_ptr<WebSocket> ws = Board::GetInstance().GetNetwork()->CreateWebSocket(2);
         if (ws == nullptr) {
