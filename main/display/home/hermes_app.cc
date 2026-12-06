@@ -1,5 +1,9 @@
 // hermes_app.cc —— Hermes 对讲(hermes-gadget.v1 客户端)。
-// 协议参考 M5Tab5 app_hermes(与 OrangePi gadget 网关实测互通):
+// 协议参考 M5Tab5 app_hermes(与 OrangePi gadget 网关实测互通)。
+// 连接方式 2026-12-06 同步 Zero 定版公网链(Tab5 a04363a 同源):
+//   默认 wss://www.apisz.top/gadget(ECS Caddy→frp→Pi 8765,家里也一样);
+//   hub 门禁必查 hello.token(缺=bad_token),token 在 git-ignored 的
+//   hermes_token.h + NVS "hermes"/"tok";公网失败自动回退 LAN 直连。
 //   ws(/gadget) → hello → challenge{nonce} → auth{mac|key} → welcome{paired}
 //   语音: audio.start(tap) → 二进制帧[4B头:0x01,stream,seq_le16 + PCM16] → audio.end
 //   下行: audio.start{rate=16000} → 二进制帧 → audio.end;文本: transcript/reply.delta/reply
@@ -13,6 +17,13 @@
 
 #include "hermes_app.h"
 #include "hermes_crypto.h"
+
+#if __has_include("hermes_token.h")
+#include "hermes_token.h"   // git-ignored;HERMES_GADGET_TOKEN 编译期兜底
+#endif
+#ifndef HERMES_GADGET_TOKEN
+#define HERMES_GADGET_TOKEN ""
+#endif
 
 #include "theme.h"
 #include "settings.h"
@@ -74,7 +85,12 @@ static int64_t s_last_text_us = 0;            // s_ui_mu 保护
 static bool s_screen_off = false;             // LVGL 线程独占
 static uint8_t s_saved_bright = 0;
 
-static constexpr const char* kDefaultUrl = "ws://192.168.1.200:8765/gadget";
+// 2026-12-06 定版统一公网链(免随网络切换);LAN 直连作为失败回退保留
+// (wss 握手要一块 ~8.5K 连续堆收证书记录,堆碎时 LAN 明文是保底)。
+// hub 门禁对两条路都查 hello.token。
+static constexpr const char* kDefaultUrl = "wss://www.apisz.top/gadget";
+static constexpr const char* kFallbackUrl = "ws://192.168.1.200:8765/gadget";
+static constexpr const char* kLegacyLanUrl = kFallbackUrl;   // 12-06 前的旧默认
 static constexpr const char* kDeviceName = "AI Passport";
 static constexpr const char* kFirmware = "1.0.0";
 static constexpr int kMicRingCap = 8192;   // 2 的幂;256ms @16k mono(上限)
@@ -411,11 +427,22 @@ static std::string s_server_url;
 std::string HermesDeviceId() { return s_device_id; }
 const uint8_t* HermesDeviceKey() { return s_device_key; }
 
+static std::string s_access_token;
+
 static void LoadIdentity() {
     if (!s_device_id.empty()) return;
     {
         Settings st("hermes", true);
-        s_server_url = st.GetString("url", kDefaultUrl);
+        // 12-06 前的旧默认(LAN 直连)不再跟随:视为未配置,统一走定版公网链
+        std::string url = st.GetString("url");
+        if (url.empty() || url == kLegacyLanUrl) url = kDefaultUrl;
+        s_server_url = url;
+        // token:NVS 优先,空时回填编译期兜底(串口只报长度不报值)
+        s_access_token = st.GetString("tok");
+        if (s_access_token.empty() && HERMES_GADGET_TOKEN[0] != '\0') {
+            s_access_token = HERMES_GADGET_TOKEN;
+            st.SetString("tok", s_access_token);
+        }
         std::string kb64 = st.GetString("key");
         std::vector<uint8_t> key;
         if (!kb64.empty()) hermes_crypto::base64_decode(kb64, key);
@@ -427,7 +454,8 @@ static void LoadIdentity() {
         memcpy(s_device_key, key.data(), 32);
     }
     s_device_id = hermes_crypto::device_id_for_key(s_device_key, 32);
-    ESP_LOGI(TAG, "identity: %s @ %s", s_device_id.c_str(), s_server_url.c_str());
+    ESP_LOGI(TAG, "identity: %s @ %s (token %uB)", s_device_id.c_str(),
+             s_server_url.c_str(), (unsigned)s_access_token.size());
 }
 
 static std::string BuildHello() {
@@ -438,6 +466,9 @@ static std::string BuildHello() {
     cJSON_AddStringToObject(h, "name", kDeviceName);
     cJSON_AddStringToObject(h, "board", "folo-ai-passport");
     cJSON_AddStringToObject(h, "firmware", kFirmware);
+    if (!s_access_token.empty()) {
+        cJSON_AddStringToObject(h, "token", s_access_token.c_str());   // hub 门禁
+    }
 
     cJSON* caps = cJSON_CreateObject();
     cJSON* disp = cJSON_CreateObject();
@@ -632,6 +663,12 @@ static void HermesNetTask(void* arg) {
         SetNote("内存不足,语音不可用", 5);
     }
 
+    const char* urls[2] = {s_server_url.c_str(), kFallbackUrl};
+    int url_idx = 0;
+    if (s_server_url == kFallbackUrl) {
+        urls[0] = kFallbackUrl;
+        urls[1] = kDefaultUrl;
+    }
     while (!s_stop.load()) {
         s_state.store(H_CONNECTING);
         std::unique_ptr<WebSocket> ws = Board::GetInstance().GetNetwork()->CreateWebSocket(2);
@@ -645,8 +682,11 @@ static void HermesNetTask(void* arg) {
         ws->SetReceiveBufferSize(4096);
         ws->OnData(HermesOnWsData);
 
-        if (!ws->Connect(s_server_url.c_str())) {
-            ESP_LOGW(TAG, "ws connect failed");
+        if (!ws->Connect(urls[url_idx])) {
+            ESP_LOGW(TAG, "ws connect failed: %s", urls[url_idx]);
+            // 公网链失败(含 wss 握手撞上 8.5K 连续堆墙)→ 下一轮换 LAN 直连,
+            // 再失败再换回来:两条链轮换,直到某条连上
+            url_idx = 1 - url_idx;
             ws.reset();
             s_state.store(H_OFF);
             for (int w = 0; w < (int)backoff_ms / 100 && !s_stop.load(); ++w) {

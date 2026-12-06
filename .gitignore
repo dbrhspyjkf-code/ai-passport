@@ -25,3 +25,6 @@ mmap_generate_*.h
 
 # 想法云 token(私有)
 main/display/home/idea_token.h
+
+# Hermes gadget hub 门禁令牌(私有)
+main/display/home/hermes_token.h
