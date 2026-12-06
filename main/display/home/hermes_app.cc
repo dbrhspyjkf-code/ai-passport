@@ -101,6 +101,32 @@ static constexpr int kSpkRingCap = 4096;   // 128ms;服务端按实时节奏下�
 // 想法录音同规格已实测完全可用;不够时降 2048(64ms)。
 static int s_mic_ring_cap = kMicRingCap;
 static int s_spk_ring_cap = kSpkRingCap;
+
+// ── TTS 保证金:连接成功时(堆最干净)预持一块 12K;TTS 下行开始的瞬间
+// 释放——TTS 流会让 ws 收包路径做一次 >8K 的连续分配,堆只剩 ~15K/最大块
+// 8K 时正好放不下 → operator new 抛 bad_alloc → abort 重启(2026-12-06
+// 两次复测,tts start 后 ~200ms 必崩)。释放后堆瞬间多出 12K 连续块,大
+// 分配放得下;TTS 播完/会话退出再收回。
+static uint8_t* s_tts_reserve = nullptr;
+static void TtsReserveHold() {
+    if (s_tts_reserve != nullptr) return;
+    if (heap_caps_get_free_size(MALLOC_CAP_DEFAULT) >= 20000) {
+        s_tts_reserve = (uint8_t*)malloc(12288);
+        if (s_tts_reserve != nullptr) {
+            ESP_LOGI(TAG, "tts reserve held 12K (free=%u largest=%u)",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+        }
+    }
+}
+static void TtsReserveRelease() {
+    if (s_tts_reserve == nullptr) return;
+    free(s_tts_reserve);
+    s_tts_reserve = nullptr;
+    ESP_LOGI(TAG, "tts reserve released (free=%u largest=%u)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+}
 static constexpr size_t kMicFrameBytes = 1280;  // 40ms @16kHz PCM16
 
 // ── 会话状态(文件级静态,单实例;生命周期见 hermes_app.h 注释) ──
@@ -389,6 +415,7 @@ static void HandleText(const char* data, size_t len) {
         }
         // hello 只声明 16k pcm16,服务端按此转码下发
         if (cJSON_IsNumber(rate) && rate->valueint == 16000 && cJSON_IsNumber(stream)) {
+            TtsReserveRelease();   // 大帧要来了:先放保证金给 ws 层腾大块
             {
                 std::lock_guard<std::mutex> lk(s_spk_mu);
                 s_spk_head = s_spk_tail = 0;
@@ -603,6 +630,7 @@ static void HermesSpkTask(void* arg) {
                 s_spk_active.store(false);
                 int cur = s_state.load();
                 if (cur == H_SPEAKING) s_state.store(H_READY);
+                TtsReserveHold();   // TTS 播完:收回保证金
                 {
                     std::lock_guard<std::mutex> lk(s_ui_mu);
                     s_last_text_us = now_us();   // 字幕 5s 滞留起点
@@ -760,6 +788,7 @@ static void HermesNetTask(void* arg) {
         s_welcomed.store(false);
         s_state.store(H_HANDSHAKE);
         ws->Send(BuildHello());
+        TtsReserveHold();   // 连接成功、堆最干净:预持 TTS 保证金
         ESP_LOGI(TAG, "hello sent");
 
         uint32_t hs_start = now_ms();
@@ -818,6 +847,7 @@ static void HermesNetTask(void* arg) {
     for (int i = 0; i < 100 && !s_spk_exited.load(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    TtsReserveRelease();
     free(s_mic_ring); s_mic_ring = nullptr;
     free(s_spk_ring); s_spk_ring = nullptr;
     s_running.store(false);
