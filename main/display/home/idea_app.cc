@@ -771,13 +771,19 @@ static void IdeaFetchTask(void* arg) {
     // ~7.7K——malloc(8192) 必失败且失败路径曾锁内 vTaskDelete(锁泄漏=冻结)
     char* body = nullptr;
     size_t body_cap = 0;
-    for (size_t want : {8192U, 6144U, 4096U}) {
+    for (size_t want : {8192U, 6144U, 4096U, 3072U, 2048U}) {
         body = (char*)malloc(want);
         if (body != nullptr) {
             body_cap = want;
             break;
         }
     }
+    // 条数随缓冲缩:长文字想法的响应可到 ~3KB/20 条,小缓冲拉满必截断
+    // → JSON 解析失败。缓冲越小要的条数越少(列表显示的是最新条目)。
+    const char* limit;
+    if (body_cap >= 6144) limit = "20";
+    else if (body_cap >= 4096) limit = "12";
+    else limit = "6";
     if (body == nullptr) {
         {
             std::lock_guard<std::mutex> lk(s_ui_mu);
@@ -831,9 +837,11 @@ static void IdeaFetchTask(void* arg) {
         body[len > 0 ? len : 0] = '\0';
         return status;
     };
-    int status = http_get("http://192.168.1.200:8766/api/idea/notes?limit=20", nullptr);
+    int status = http_get(
+        (std::string("http://192.168.1.200:8766/api/idea/notes?limit=") + limit).c_str(),
+        nullptr);
     if (status != 200 && !pi_only) {
-        std::string ecs = std::string(kIdeaBase) + "/v1/notes?limit=20";
+        std::string ecs = std::string(kIdeaBase) + "/v1/notes?limit=" + limit;
         status = http_get(ecs.c_str(), kIdeaCACert);
     }
     int len = status == 200 ? (int)strlen(body) : 0;
@@ -913,18 +921,19 @@ IdeaApp& IdeaApp::Get() {
 void IdeaApp::Create(lv_obj_t* parent) {
     if (root_ != nullptr) return;
 
-    // 拉取先行:fetch 任务的 8K 栈必须在 UI 对象把堆切碎之前从最大连续块里
-    // 拿到。进 APP 前堆 largest 常 ~10K,UI 的 ~6K 小对象一铺,largest 掉到
-    // ~3K,6-8K 栈/收包缓冲就再也拿不到 → "内存不足,没拉取"且 MQTT 重连的
-    // 证书校验跟着死(2026-12-06 开机直进想法实锤)。任务内部会等协议拆完
-    // 再动大块;Enter 的常规触发因 s_fetching 互斥不会重复建任务。
+    // 拉取先行:fetch 任务必须在 UI 对象把堆切碎之前建好。栈档按最大块
+    // 选:≥8192 才用 8192 档(全功能,含 ECS 直连回退的 TLS);否则 6144
+    // Pi-only(arg=1)。**6144 优先**:Pi 明文代理是主路径,8192 栈会把
+    // 唯一的大块整个吃掉,UI 一铺 largest 只剩 ~3.3K,收包缓冲 4096 就
+    // 拿不到 → "内存不足"(2026-12-06 二次实锤)。收包缓冲在任务内按
+    // 拿到的尺寸降档,响应条数随缓冲缩(见 IdeaFetchTask)。
     if (!s_fetching.load() && TokenReady()) {
         s_fetching.store(true);
-        // 8192 档全功能(Pi 代理+ECS 回退);6144 档 Pi-only(arg=1)
-        if (xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) != pdPASS &&
-            xTaskCreate(IdeaFetchTask, "idea_fetch", 6144, (void*)1, 1, nullptr) != pdPASS) {
-            s_fetching.store(false);
-        }
+        bool full = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) >= 8192;
+        bool ok = full
+            ? xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) == pdPASS
+            : xTaskCreate(IdeaFetchTask, "idea_fetch", 6144, (void*)1, 1, nullptr) == pdPASS;
+        if (!ok) s_fetching.store(false);
     }
 
     root_ = lv_obj_create(parent);
