@@ -1,4 +1,9 @@
-// poller.cc —— 统一后台轮询 task。
+// poller.cc —— 统一数据拉取 task(触发式,2026-12-06 定版:打开才连接)。
+// 不再周期自转:只在"打开"事件跑一轮——开机首轮 / 亮屏唤醒沿
+// (RequestRefresh,lvgl_display 仲裁)/ 打开 APP 的强制请求
+// (Opi/Health/Lottery force)。agenda+金融/weather/IPO 都在轮里,受
+// 12K 堆防护栏约束。失败 60s 补试一次,仍失败等下次触发,杜绝
+// Pi 离线时的重试长转。息屏期间 arbiter 直接整停本任务。
 #include "poller.h"
 #include "assets/lang_config.h"
 #include "application.h"
@@ -103,7 +108,7 @@ void Poller::Loop() {
     task_alive_.store(true);
     const uint32_t my_gen = generation_.load();   // Stop 后若被快速 Start,老任务凭此严格退出
     auto now_min = []() { return (uint32_t)(esp_timer_get_time() / 1000000ULL / 60); };
-    uint32_t last_weather = 0, last_opi = 0, last_round = 0;
+    uint32_t last_weather = 0, last_round = 0;
     bool first_round = true;
 
     // 等 Wi-Fi 获得 IP(否则首个 HTTP 在无网络时发起会永久阻塞——
@@ -167,6 +172,7 @@ void Poller::Loop() {
         // 金融列表画满后空闲堆只剩 ~11KB,这时再起一轮 HTTP 会占掉留给小智
         // TLS 写缓冲(整块 4.4KB)的空间 → MQTT 断线且重连(4.8KB)不上。
         // 跳过算本轮失败:30 秒后再试,内存回来(退出金融)即恢复。
+        static bool retried = false;   // 本触发周期内失败已补试过(下一触发重置)
         bool agenda_ok = false;
         if (heap_guard()) {
             ESP_LOGI(TAG, "round start (t=%us, refresh=%d)", (unsigned)(esp_timer_get_time() / 1000000ULL),
@@ -185,18 +191,11 @@ void Poller::Loop() {
             last_weather = weather_ok ? now_min() : last_weather;
             vTaskDelay(pdMS_TO_TICKS(200));
         }
-        // OrangePi 状态 + 新股申购:5 分钟节奏(GLM 摘除后独立计时)
-        due = first_round || (now - last_opi >= 5);
-        if (due && heap_guard()) {
+        // 新股申购(主页常显,数据日级):随触发轮刷新
+        if (heap_guard()) {
             Beat();
-            OpiService::Get().Poll();
-            last_opi = now_min();
+            IpoService::Get().Poll();
             vTaskDelay(pdMS_TO_TICKS(200));
-            if (heap_guard()) {
-                Beat();
-                IpoService::Get().Poll();
-                vTaskDelay(pdMS_TO_TICKS(200));
-            }
         }
         // OrangePi 状态:仅按需(APP 打开/OK 刷新),无后台周期
         if (OpiService::Get().ConsumeForce()) {
@@ -218,19 +217,32 @@ void Poller::Loop() {
         first_round = false;
         last_weather = last_weather;  // no-op,保持变量活跃
 
-        // 全部成功等 5 分钟;有失败 30 秒后重试失败项
+        // 触发式等待(2026-12-06):成功后无限等触发,不再周期自转;
+        // 失败 60s 补试一次,仍失败等下次触发(Pi 离线时不搞重试长转)
         bool round_ok = agenda_ok && weather_ok;
-        int wait_seconds = round_ok ? 300 : 30;
-        for (int i = 0; i < wait_seconds * 2; i++) {
-            if (!running_.load() || generation_.load() != my_gen) break;   // Stop 快速退出
-            if (refresh_now_.exchange(false)) break;
-            if (OpiService::Get().ForcePending()) break;   // OrangePi 手动刷新快速响应
-            if (HealthService::Get().ForcePending()) break;
-            if (LotteryService::Get().ForcePending()) break;
-            Beat();   // 空闲等待也算存活,否则 5 分钟间隔会被看门狗误判
-            vTaskDelay(pdMS_TO_TICKS(500));
-        }
         (void)last_round;
+        if (round_ok || retried) {
+            for (;;) {
+                if (!running_.load() || generation_.load() != my_gen) break;
+                if (refresh_now_.exchange(false)) { retried = false; break; }
+                if (OpiService::Get().ForcePending()) { retried = false; break; }
+                if (HealthService::Get().ForcePending()) { retried = false; break; }
+                if (LotteryService::Get().ForcePending()) { retried = false; break; }
+                Beat();   // 空闲等待也算存活,否则会被看门狗误判
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+        } else {
+            for (int i = 0; i < 120; i++) {   // 60s
+                if (!running_.load() || generation_.load() != my_gen) break;
+                if (refresh_now_.exchange(false)) { retried = false; break; }
+                if (OpiService::Get().ForcePending()) { retried = false; break; }
+                if (HealthService::Get().ForcePending()) { retried = false; break; }
+                if (LotteryService::Get().ForcePending()) { retried = false; break; }
+                Beat();
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+            retried = true;
+        }
     }
     task_alive_.store(false);
     vTaskDelete(NULL);   // Stop 后自删(释放栈)
