@@ -12,7 +12,8 @@
 //   - 会话期单住户:ResetProtocol 拆 MQTT/TLS(15-25K);Opus 解码器常驻
 //     +Poller Stop;退出后 RequestProtocolRestore(Application 主任务等任务退净再恢复)
 //   - LVGL 对象 5 个,文本只 set_text(渲染大坑:出生后改宽度不渲染)
-//   - 任务栈 net=4096/spk=3072(radio_stream 同级);环 8K×2 且堆不足则不分配
+//   - 任务栈 net=8192(wss TLS 验签深栈;拿不出降 4096+仅 LAN)/spk=3072;
+//     环 4096×2 阶梯且堆不足则不分配
 //   - Destroy 不等任务(持 LVGL 锁等待会饿死 taskLVGL);任务自退后 free 环
 
 #include "hermes_app.h"
@@ -102,31 +103,18 @@ static constexpr int kSpkRingCap = 4096;   // 128ms;服务端按实时节奏下�
 static int s_mic_ring_cap = kMicRingCap;
 static int s_spk_ring_cap = kSpkRingCap;
 
-// ── TTS 保证金:连接成功时(堆最干净)预持一块 12K;TTS 下行开始的瞬间
-// 释放——TTS 流会让 ws 收包路径做一次 >8K 的连续分配,堆只剩 ~15K/最大块
-// 8K 时正好放不下 → operator new 抛 bad_alloc → abort 重启(2026-12-06
-// 两次复测,tts start 后 ~200ms 必崩)。释放后堆瞬间多出 12K 连续块,大
-// 分配放得下;TTS 播完/会话退出再收回。
-static uint8_t* s_tts_reserve = nullptr;
-static void TtsReserveHold() {
-    if (s_tts_reserve != nullptr) return;
-    if (heap_caps_get_free_size(MALLOC_CAP_DEFAULT) >= 20000) {
-        s_tts_reserve = (uint8_t*)malloc(12288);
-        if (s_tts_reserve != nullptr) {
-            ESP_LOGI(TAG, "tts reserve held 12K (free=%u largest=%u)",
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
-                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-        }
-    }
-}
-static void TtsReserveRelease() {
-    if (s_tts_reserve == nullptr) return;
-    free(s_tts_reserve);
-    s_tts_reserve = nullptr;
-    ESP_LOGI(TAG, "tts reserve released (free=%u largest=%u)",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-}
+// net 任务降级标志:8K 栈拿不出时用 4K 栈建任务——4K 栈做不了 wss 的
+// TLS 握手(证书验签 SHA-512 深栈必溢出,2026-12-06 Stack protection
+// fault 实锤),此时只走 LAN 明文链
+static std::atomic<bool> s_net_stack_small{false};
+
+// ── TTS 保证金已撤(f937e38 实测证伪,2026-12-06)──前提"ws 收包路径有
+// 一笔 >8K 连续分配"不成立:hub 侧 TTS 本就按 40ms/1280B 分帧
+// (AudioOut._frame_bytes),ml307 收包路径三笔分配(receive_buffer_/
+// payload/current_message_)全部 ≤~4K。而 12K 保证金在真实堆况下
+// (UI+环铺完最大块仅 7.6-9.2K)从未 malloc 成功过——是零保护的死代码。
+// 会话准入门槛(largest≥3072)继续兜底;若 TTS 期再出 bad_alloc,
+// 靠串口守护抓真实回溯定位分配点。
 static constexpr size_t kMicFrameBytes = 1280;  // 40ms @16kHz PCM16
 
 // ── 会话状态(文件级静态,单实例;生命周期见 hermes_app.h 注释) ──
@@ -415,7 +403,13 @@ static void HandleText(const char* data, size_t len) {
         }
         // hello 只声明 16k pcm16,服务端按此转码下发
         if (cJSON_IsNumber(rate) && rate->valueint == 16000 && cJSON_IsNumber(stream)) {
-            TtsReserveRelease();   // 大帧要来了:先放保证金给 ws 层腾大块
+            // 廉价防御(替代已撤的 12K 保证金):块紧张时异步清字形缓存腾
+            // 连续块——必须在 LVGL/main 上下文跑,rx 任务只投递
+            if (heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) < 6144) {
+                Application::GetInstance().Schedule([] {
+                    Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
+                });
+            }
             {
                 std::lock_guard<std::mutex> lk(s_spk_mu);
                 s_spk_head = s_spk_tail = 0;
@@ -425,7 +419,9 @@ static void HandleText(const char* data, size_t len) {
             s_spk_active.store(true);
             int cur = s_state.load();
             if (cur == H_THINKING || cur == H_READY) s_state.store(H_SPEAKING);
-            ESP_LOGI(TAG, "tts start stream=%d", stream->valueint);
+            ESP_LOGI(TAG, "tts start stream=%d (free=%u largest=%u)", stream->valueint,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
         }
     } else if (strcmp(type, "audio.end") == 0) {
         s_spk_eof.store(true);
@@ -630,7 +626,6 @@ static void HermesSpkTask(void* arg) {
                 s_spk_active.store(false);
                 int cur = s_state.load();
                 if (cur == H_SPEAKING) s_state.store(H_READY);
-                TtsReserveHold();   // TTS 播完:收回保证金
                 {
                     std::lock_guard<std::mutex> lk(s_ui_mu);
                     s_last_text_us = now_us();   // 字幕 5s 滞留起点
@@ -714,29 +709,53 @@ static void HermesNetTask(void* arg) {
     // 会话准入门槛:异常碎片化的堆上带病开会话,TTS 流一来就会 operator new
     // 抛 bad_alloc → abort 重启(2026-12-06"查询系统状态"实锤:free=13280/
     // largest=2944 进场,tts start 即崩)。连不上也能活,分配抛异常活不了。
-    // 门槛在环分配之后量:关键是最大连续块(会话内最大单笔 new=WS 收缓冲
-    // 4096),free 只做兜底。健康开机环后 free≈13K/largest≥8K → 放行;
-    // 碎堆 largest 2944 → 拒绝。首版 free<14000 误拒健康开机(环吃了 16K
-    // 后剩 13.4K,2026-12-06 用户实锤),已修。
+    // 门槛在环分配之后量:关键是最大连续块。会话内最大单笔 new=WS 收包
+    // 路径(hub 按 40ms/1280B 分帧,TCP 段 1500B → receive_buffer_/payload/
+    // current_message_ 三笔全部 ≤~3K)。阈值 3072 而非 4096:8K net 栈
+    // 多吃 4K 大块后,健康开机的余量就在这一档(4096 会把健康开机拦死)。
+    // wss 发送路径的 4437B TLS 写缓冲不归门槛管——分配失败=Send 失败=
+    // 优雅断线轮换 LAN,能自愈;free 只做兜底。
+    // 门槛必须可重试(2026-12-06 实锤):开机 ~12s 直进 Hermes 时协议拆除
+    // /接口任务退净还在进行,堆在谷底(largest 3584)被一次性拒死=用户
+    // 看到"内存不足";实测 ~20s 后堆自愈。先重试 10×3s(期间补环+显示
+    // 连接中),仍不行才拒——重启不再是唯一恢复路径。
     bool refused = false;
     {
-        uint32_t fr = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        uint32_t lg = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
-        if (lg < 4096 || fr < 6000) {
-            ESP_LOGE(TAG, "heap too fragmented for a session (free=%u largest=%u), refusing",
-                     (unsigned)fr, (unsigned)lg);
-            SetNote("内存不足 · 重启后恢复", 8);
-            AudioService::SetInputTap(nullptr);
-            Application::GetInstance().GetAudioService().ForceInputActive(false);
-            s_stop.store(true);   // spk 任务据此退出,环走下方统一清理
-            s_state.store(H_OFF);
-            refused = true;
+        int gate_tries = 0;
+        while (true) {
+            uint32_t fr = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+            uint32_t lg = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
+            if (lg >= 3072 && fr >= 5000) break;
+            if (s_stop.load() || ++gate_tries > 10) {
+                ESP_LOGE(TAG, "heap too fragmented for a session (free=%u largest=%u), refusing",
+                         (unsigned)fr, (unsigned)lg);
+                if (!s_stop.load()) {   // 用户主动退出时不误报
+                    SetNote("内存不足 · 重启后恢复", 8);
+                }
+                AudioService::SetInputTap(nullptr);
+                Application::GetInstance().GetAudioService().ForceInputActive(false);
+                s_stop.store(true);   // spk 任务据此退出,环走下方统一清理
+                s_state.store(H_OFF);
+                refused = true;
+                break;
+            }
+            s_state.store(H_CONNECTING);   // 重试期间 UI 显示连接中,不吓人
+            ESP_LOGI(TAG, "gate retry %d/10 (free=%u largest=%u)",
+                     gate_tries, (unsigned)fr, (unsigned)lg);
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            EnsureHermesRings();   // 堆回来了先把环补上再量
         }
     }
 
     const char* urls[2] = {s_server_url.c_str(), kFallbackUrl};
     int url_idx = 0;
-    if (s_server_url == kFallbackUrl) {
+    if (s_net_stack_small.load()) {
+        // 4K 栈做不了 wss TLS 握手(必栈溢出):只轮换 LAN;堆若一直拿
+        // 不出 8K,退出重进会话会再试一次 8K 栈
+        urls[0] = kFallbackUrl;
+        urls[1] = kFallbackUrl;
+        ESP_LOGW(TAG, "net stack 4K: wss disabled, LAN only");
+    } else if (s_server_url == kFallbackUrl) {
         urls[0] = kFallbackUrl;
         urls[1] = kDefaultUrl;
     }
@@ -788,7 +807,6 @@ static void HermesNetTask(void* arg) {
         s_welcomed.store(false);
         s_state.store(H_HANDSHAKE);
         ws->Send(BuildHello());
-        TtsReserveHold();   // 连接成功、堆最干净:预持 TTS 保证金
         ESP_LOGI(TAG, "hello sent");
 
         uint32_t hs_start = now_ms();
@@ -847,7 +865,6 @@ static void HermesNetTask(void* arg) {
     for (int i = 0; i < 100 && !s_spk_exited.load(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    TtsReserveRelease();
     free(s_mic_ring); s_mic_ring = nullptr;
     free(s_spk_ring); s_spk_ring = nullptr;
     s_running.store(false);
@@ -1123,7 +1140,23 @@ void HermesApp::StartSession() {
         s_note_until_us = 0;
     }
     s_running.store(true);
-    BaseType_t net_ok = xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr);
+    // wss 公网链的 TLS 握手是深栈路径(回溯:WebSocket::Connect→EspSsl→
+    // mbedtls_ssl_handshake→x509 证书验签→SHA-512),4K 栈必溢出——
+    // 2026-12-06 f937e38 上机 Stack protection fault 三连实锤,结构解法
+    // 抬高堆后 wss 首次真正走到验签才暴露。本项目 TLS 任务 ≥8K 是老结论
+    // (idea APP 同款:4K 时栈溢出伪装成 x509 ALLOC)。8K 拿不出(开机
+    // 早期/碎堆)降 4K+仅 LAN,退出重进再试。
+    BaseType_t net_ok = xTaskCreate(HermesNetTask, "hermes_net", 8192, nullptr, 2, nullptr);
+    if (net_ok != pdPASS) {
+        s_net_stack_small.store(true);
+        net_ok = xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr);
+        ESP_LOGW(TAG, "net 8K stack unavailable, fallback 4K + LAN only "
+                      "(free=%u largest=%u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+    } else {
+        s_net_stack_small.store(false);
+    }
     BaseType_t spk_ok = pdPASS;
     if (net_ok == pdPASS) {
         spk_ok = xTaskCreate(HermesSpkTask, "hermes_spk", 3072, nullptr, 1, nullptr);
