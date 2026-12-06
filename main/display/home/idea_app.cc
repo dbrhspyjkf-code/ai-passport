@@ -648,12 +648,7 @@ static void IdeaFetchTask(void* arg) {
         body = body_fallback;
         body_cap = sizeof(body_fallback);
     }
-    static bool tz_done = false;
-    if (!tz_done) {
-        setenv("TZ", "CST-8", 1);
-        tzset();
-        tz_done = true;
-    }
+    // TZ 自 menu-home 起在 app_main 开机单线程设置(见 main.cc)
     int len = 0;
     esp_http_client_config_t cfg = {};
     std::string url = std::string(kIdeaBase) + "/v1/notes?limit=20";
