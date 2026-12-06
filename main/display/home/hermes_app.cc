@@ -5,7 +5,7 @@
 //   下行: audio.start{rate=16000} → 二进制帧 → audio.end;文本: transcript/reply.delta/reply
 //
 // C3 资源纪律(全部为实测教训):
-//   - 会话期单住户:ResetProtocol 拆 MQTT/TLS(15-25K)+ReleaseRadioMemory(opus 解码器)
+//   - 会话期单住户:ResetProtocol 拆 MQTT/TLS(15-25K);Opus 解码器常驻
 //     +Poller Stop;退出后 RequestProtocolRestore(Application 主任务等任务退净再恢复)
 //   - LVGL 对象 5 个,文本只 set_text(渲染大坑:出生后改宽度不渲染)
 //   - 任务栈 net=4096/spk=3072(radio_stream 同级);环 8K×2 且堆不足则不分配
@@ -77,8 +77,12 @@ static uint8_t s_saved_bright = 0;
 static constexpr const char* kDefaultUrl = "ws://192.168.1.200:8765/gadget";
 static constexpr const char* kDeviceName = "AI Passport";
 static constexpr const char* kFirmware = "1.0.0";
-static constexpr int kMicRingCap = 8192;   // 2 的幂;256ms @16k mono
-static constexpr int kSpkRingCap = 8192;   // 256ms;服务端按实时节奏下发
+static constexpr int kMicRingCap = 8192;   // 2 的幂;256ms @16k mono(上限)
+static constexpr int kSpkRingCap = 8192;   // 256ms;服务端按实时节奏下发(上限)
+// 实际容量阶梯 8192→4096:碎堆 largest 常 ~8-9K,8192 差一点分不到
+// (idea 2026-12-06 实锤);4096=128ms,服务端/麦克风都按实时节奏,够用
+static int s_mic_ring_cap = kMicRingCap;
+static int s_spk_ring_cap = kSpkRingCap;
 static constexpr size_t kMicFrameBytes = 1280;  // 40ms @16kHz PCM16
 
 // ── 会话状态(文件级静态,单实例;生命周期见 hermes_app.h 注释) ──
@@ -189,9 +193,9 @@ static void MicPush(const uint8_t* p, size_t len) {
     std::lock_guard<std::mutex> lk(s_mic_mu);
     if (s_mic_ring == nullptr) return;
     size_t used = s_mic_head - s_mic_tail;
-    if (kMicRingCap - used < len) return;   // 满:丢新(录音期网络停顿才可能)
-    size_t pos = s_mic_head & (kMicRingCap - 1);
-    size_t first = kMicRingCap - pos;
+    if ((size_t)s_mic_ring_cap - used < len) return;   // 满:丢新(录音期网络停顿才可能)
+    size_t pos = s_mic_head & (s_mic_ring_cap - 1);
+    size_t first = s_mic_ring_cap - pos;
     if (first > len) first = len;
     memcpy(s_mic_ring + pos, p, first);
     if (len > first) memcpy(s_mic_ring, p + first, len - first);
@@ -202,8 +206,8 @@ static size_t MicPop(uint8_t* dst, size_t len) {
     std::lock_guard<std::mutex> lk(s_mic_mu);
     size_t used = s_mic_head - s_mic_tail;
     if (used < len) return 0;
-    size_t pos = s_mic_tail & (kMicRingCap - 1);
-    size_t first = kMicRingCap - pos;
+    size_t pos = s_mic_tail & (s_mic_ring_cap - 1);
+    size_t first = s_mic_ring_cap - pos;
     if (first > len) first = len;
     memcpy(dst, s_mic_ring + pos, first);
     if (len > first) memcpy(dst + first, s_mic_ring, len - first);
@@ -220,9 +224,9 @@ static void SpkPush(const uint8_t* p, size_t len) {
     std::lock_guard<std::mutex> lk(s_spk_mu);
     if (s_spk_ring == nullptr) return;
     size_t used = s_spk_head - s_spk_tail;
-    if (kSpkRingCap - used < len) return;   // 满:丢新(I2S 阻塞节流兜底)
-    size_t pos = s_spk_head & (kSpkRingCap - 1);
-    size_t first = kSpkRingCap - pos;
+    if ((size_t)s_spk_ring_cap - used < len) return;   // 满:丢新(I2S 阻塞节流兜底)
+    size_t pos = s_spk_head & (s_spk_ring_cap - 1);
+    size_t first = s_spk_ring_cap - pos;
     if (first > len) first = len;
     memcpy(s_spk_ring + pos, p, first);
     if (len > first) memcpy(s_spk_ring, p + first, len - first);
@@ -551,8 +555,8 @@ static void HermesSpkTask(void* arg) {
             take = used < 1024 ? used : 1024;
             take &= ~(size_t)1;   // 恒偶数字节(16bit 对齐)
             if (take > 0) {
-                size_t pos = s_spk_tail & (kSpkRingCap - 1);
-                size_t first = kSpkRingCap - pos;
+                size_t pos = s_spk_tail & (s_spk_ring_cap - 1);
+                size_t first = s_spk_ring_cap - pos;
                 if (first > take) first = take;
                 memcpy(chunk, s_spk_ring + pos, first);
                 if (take > first) {
@@ -606,15 +610,19 @@ static void HermesNetTask(void* arg) {
          ++w) {
         vTaskDelay(pdMS_TO_TICKS(50));   // 通常几十 ms 拆完;最多等 3s
     }
-    if (s_mic_ring == nullptr) {
+    for (int cap : {kMicRingCap, 4096}) {
+        if (s_mic_ring != nullptr) break;
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        s_mic_ring = (free_now - kMicRingCap >= 10240)
-                         ? (uint8_t*)malloc(kMicRingCap) : nullptr;
+        if (free_now - cap < 10240) continue;
+        s_mic_ring = (uint8_t*)malloc(cap);
+        if (s_mic_ring != nullptr) s_mic_ring_cap = cap;
     }
-    if (s_spk_ring == nullptr) {
+    for (int cap : {kSpkRingCap, 4096}) {
+        if (s_spk_ring != nullptr) break;
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        s_spk_ring = (free_now - kSpkRingCap >= 10240)
-                         ? (uint8_t*)malloc(kSpkRingCap) : nullptr;
+        if (free_now - cap < 10240) continue;
+        s_spk_ring = (uint8_t*)malloc(cap);
+        if (s_spk_ring != nullptr) s_spk_ring_cap = cap;
     }
     ESP_LOGI(TAG, "rings: mic=%d spk=%d (free=%u largest=%u)",
              s_mic_ring != nullptr, s_spk_ring != nullptr,
@@ -967,7 +975,8 @@ void HermesApp::StartSession() {
     // 顺手释放懒建解码器;退出路径在 restore 定时器里重建(9f22d6b 组合)
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     Application::GetInstance().ResetProtocol();
-    Application::GetInstance().GetAudioService().ReleaseRadioMemory();
+    // Opus 解码器/重采样器改常驻(同 idea):碎堆上释放后再也建不回来,
+    // 退出后小智 TTS 会哑(2026-12-06 decoder precreated FAILED 实锤)
     AudioService::SetInputTap(&HermesMicTap);
 
     MicFlush();

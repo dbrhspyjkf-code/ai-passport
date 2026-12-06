@@ -54,7 +54,11 @@ LV_FONT_DECLARE(font_osd_digits_22);     // OSD 计时数字(0-9 与冒号,22px 
 
 static constexpr const char* kIdeaBase = "https://oneapp.apisz.top";
 static constexpr int kSampleRate = 16000;
-static constexpr size_t kRingCap = 8192;             // 2 的幂;256ms
+static constexpr size_t kRingCap = 8192;             // 2 的幂;256ms(上限)
+// 实际容量:堆最大连续块常只有 ~8-9K(2026-12-06 实测:free 36K 但 largest
+// 7936,8192 就差 256B 分不到 → "内存不足")。4096=128ms,对 10ms 一块的
+// tap 和 5s 一段的上传绰绰有余
+static size_t s_ring_cap = kRingCap;
 // 录音分段上传:每段定长(=Content-Length);上限=ECS 单条语音 5MB
 static constexpr size_t kSegBytes = (size_t)kSampleRate * 5 * 2;          // 5s
 static constexpr int kRecMaxSec = 160;
@@ -268,12 +272,12 @@ static void IdeaMicTap(const int16_t* samples, size_t n, int channels) {
     std::lock_guard<std::mutex> lk(s_ring_mu);
     if (s_ring == nullptr) return;
     size_t used = s_head - s_tail;
-    if (kRingCap - used < len) {   // 满:丢新
+    if (s_ring_cap - used < len) {   // 满:丢新
         s_tap_drop.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    size_t pos = s_head & (kRingCap - 1);
-    size_t first = kRingCap - pos;
+    size_t pos = s_head & (s_ring_cap - 1);
+    size_t first = s_ring_cap - pos;
     if (first > len) first = len;
     memcpy(s_ring + pos, filt, first);
     if (len > first) memcpy(s_ring, (const uint8_t*)filt + first, len - first);
@@ -288,8 +292,8 @@ static size_t RingPop(uint8_t* dst, size_t len) {
     size_t used = s_head - s_tail;
     if (used < len) len = used;
     if (len == 0) return 0;
-    size_t pos = s_tail & (kRingCap - 1);
-    size_t first = kRingCap - pos;
+    size_t pos = s_tail & (s_ring_cap - 1);
+    size_t first = s_ring_cap - pos;
     if (first > len) first = len;
     memcpy(dst, s_ring + pos, first);
     if (len > first) memcpy(dst + first, s_ring, len - first);
@@ -302,15 +306,24 @@ static void RingClear() {
     s_head = s_tail = 0;
 }
 
-// 录音环(8K):会话需要时才分配,分不到返回 false 由调用方提示。
-// 留 10K 余量给录音任务栈(8K)和 HTTP 客户端。
+// 录音环:会话需要时才分配,容量阶梯 8192→4096(掩码运算要求 2 的幂)。
+// 留 10K 余量给任务栈和 HTTP 客户端。分不到返回 false 由调用方提示。
 static bool EnsureRing() {
     std::lock_guard<std::mutex> lk(s_ring_mu);
     if (s_ring != nullptr) return true;
     int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-    if (free_now - (int)kRingCap < 10240) return false;
-    s_ring = (uint8_t*)malloc(kRingCap);
-    return s_ring != nullptr;
+    for (size_t cap : {kRingCap, (size_t)4096}) {
+        if (free_now - (int)cap < 10240) continue;
+        s_ring = (uint8_t*)malloc(cap);
+        if (s_ring != nullptr) {
+            s_ring_cap = cap;
+            ESP_LOGI(TAG, "rec ring %uB (free=%u largest=%u)", (unsigned)cap,
+                     (unsigned)free_now,
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+            return true;
+        }
+    }
+    return false;
 }
 
 // ── 录音+上传任务 ──
@@ -692,6 +705,7 @@ static void IdeaDelTask(void* arg) {
 // ── 列表拉取任务 ──
 static void IdeaFetchTask(void* arg) {
     s_fetching.store(true);
+    const bool pi_only = (arg != nullptr);   // 6144 栈:TLS 握手放不下,只走 Pi 代理
     if (!TokenReady()) {
         {
             std::lock_guard<std::mutex> lk(s_ui_mu);
@@ -782,7 +796,7 @@ static void IdeaFetchTask(void* arg) {
         return status;
     };
     int status = http_get("http://192.168.1.200:8766/api/idea/notes?limit=20", nullptr);
-    if (status != 200) {
+    if (status != 200 && !pi_only) {
         std::string ecs = std::string(kIdeaBase) + "/v1/notes?limit=20";
         status = http_get(ecs.c_str(), kIdeaCACert);
     }
@@ -1112,7 +1126,10 @@ void IdeaApp::RefreshUi() {
     if (s_need_fetch.exchange(false)) {
         if (!s_fetching.load() && st != 1 && st != 2 && st != 3) {
             s_fetching.store(true);
-            if (xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) != pdPASS) {
+            // 栈阶梯:6144 档跳过 ECS 直连回退(回退走 TLS,须 8K 栈;
+            // Pi 明文代理是主路径)。arg=(void*)1=pi_only
+            if (xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) != pdPASS &&
+                xTaskCreate(IdeaFetchTask, "idea_fetch", 6144, (void*)1, 1, nullptr) != pdPASS) {
                 s_fetching.store(false);
                 s_need_fetch.store(true);
             }
@@ -1302,7 +1319,9 @@ void IdeaApp::RefreshUi() {
 void IdeaApp::StartSession() {
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     Application::GetInstance().ResetProtocol();
-    Application::GetInstance().GetAudioService().ReleaseRadioMemory();
+    // Opus 解码器/重采样器不再释放:实测碎堆上 18.4K 连续块一旦释放就
+    // 再也拿不回来(2026-12-06 两次 decoder precreated FAILED,退出后小智
+    // TTS 会哑),会话省的那点内存买不来这个险
     AudioService::SetInputTap(&IdeaMicTap);
     // 环先试一次:这时协议多半还没拆完(ResetProtocol 是异步的),分不到
     // 不要紧,fetch 任务会等协议拆完再补(见 IdeaFetchTask)
@@ -1322,9 +1341,16 @@ void IdeaApp::StartRecording() {
     // 上一条录音任务还在收尾(上传/退净):不叠第二个
     if (s_rec_alive.load()) return;
     if (s_ring == nullptr && !EnsureRing()) {
-        std::lock_guard<std::mutex> lk(s_ui_mu);
-        snprintf(s_status, sizeof(s_status), "内存不足");
-        return;
+        // 字形缓存是可再生内存:清掉重试一次(对话过后会攒一批)
+        Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
+        if (!EnsureRing()) {
+            ESP_LOGE(TAG, "rec ring alloc failed free=%u largest=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+            std::lock_guard<std::mutex> lk(s_ui_mu);
+            snprintf(s_status, sizeof(s_status), "内存不足");
+            return;
+        }
     }
     RingClear();
     s_rec_stop.store(false);
@@ -1338,18 +1364,16 @@ void IdeaApp::StartRecording() {
     // 优先级 1)建它时立刻就会抢占。任务若开场分配失败会自己把标志清掉
     // 并复位状态;建完再置位就会留下"僵尸录音中"和常开的麦克风
     s_rec_alive.store(true);
+    // 录音任务只走 Pi 明文中转(无 TLS),6144 足够;8192 先试,碎堆再降
     TaskHandle_t rec_th = nullptr;
-    if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
-        ESP_LOGW(TAG, "rec create fail (largest=%u), retry 300ms",
+    if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS &&
+        xTaskCreate(IdeaRecTask, "idea_rec", 6144, nullptr, 2, &rec_th) != pdPASS) {
+        ESP_LOGE(TAG, "rec create fail (largest=%u)",
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-        vTaskDelay(pdMS_TO_TICKS(300));
-        if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
-            ESP_LOGE(TAG, "rec create fail x2");
-            s_rec_alive.store(false);
-            std::lock_guard<std::mutex> lk(s_ui_mu);
-            snprintf(s_status, sizeof(s_status), "内存不足");
-            return;
-        }
+        s_rec_alive.store(false);
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        snprintf(s_status, sizeof(s_status), "内存不足");
+        return;
     }
     (void)rec_th;
     if (!s_rec_alive.load()) return;   // 任务开场就分配失败退出了,状态它已复位
@@ -1509,16 +1533,14 @@ void IdeaApp::HandleKey(int key) {
                     s_state.store(3);
                     ESP_LOGI(TAG, "play start: id=%s dur=%ds", pa->id, pa->dur_s);
                     TaskHandle_t th = nullptr;
-                    if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, pa, 1, &th) != pdPASS) {
-                        ESP_LOGW(TAG, "play create fail (largest=%u), retry 300ms",
+                    // 播放任务只走 Pi 明文中转(无 TLS),栈阶梯 8192→6144
+                    if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, pa, 1, &th) != pdPASS &&
+                        xTaskCreate(IdeaPlayTask, "idea_play", 6144, pa, 1, &th) != pdPASS) {
+                        ESP_LOGE(TAG, "play create fail (largest=%u)",
                                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-                        vTaskDelay(pdMS_TO_TICKS(300));
-                        if (xTaskCreate(IdeaPlayTask, "idea_play", 8192, pa, 1, &th) != pdPASS) {
-                            ESP_LOGE(TAG, "play create fail x2");
-                            free(pa);
-                            s_play_alive.store(false);
-                            s_state.store(0);
-                        }
+                        free(pa);
+                        s_play_alive.store(false);
+                        s_state.store(0);
                     }
                     (void)th;
                 } else if (!play_ok) {
