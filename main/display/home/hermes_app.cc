@@ -14,6 +14,8 @@
 #include "hermes_app.h"
 #include "hermes_crypto.h"
 
+#include "hermes_token.h"   // 菜单版回刷补丁:hub 12-06 起 hello 查 token(a933249 同源,git-ignored)
+
 #include "theme.h"
 #include "settings.h"
 #include "application.h"
@@ -403,6 +405,7 @@ static void HermesOnWsData(const char* data, size_t len, bool binary) {
 static uint8_t s_device_key[32];
 static std::string s_device_id;
 static std::string s_server_url;
+static std::string s_access_token;   // hub 门禁(菜单版回刷补丁)
 
 std::string HermesDeviceId() { return s_device_id; }
 const uint8_t* HermesDeviceKey() { return s_device_key; }
@@ -412,6 +415,13 @@ static void LoadIdentity() {
     {
         Settings st("hermes", true);
         s_server_url = st.GetString("url", kDefaultUrl);
+        // hub 12-06 起 LAN/公网都查 hello.token:NVS 优先(新固件已回填),
+        // 空时用编译期兜底并回填(与 a933249 同源;串口只报长度)
+        s_access_token = st.GetString("tok");
+        if (s_access_token.empty() && HERMES_GADGET_TOKEN[0] != '\0') {
+            s_access_token = HERMES_GADGET_TOKEN;
+            st.SetString("tok", s_access_token);
+        }
         std::string kb64 = st.GetString("key");
         std::vector<uint8_t> key;
         if (!kb64.empty()) hermes_crypto::base64_decode(kb64, key);
@@ -423,7 +433,8 @@ static void LoadIdentity() {
         memcpy(s_device_key, key.data(), 32);
     }
     s_device_id = hermes_crypto::device_id_for_key(s_device_key, 32);
-    ESP_LOGI(TAG, "identity: %s @ %s", s_device_id.c_str(), s_server_url.c_str());
+    ESP_LOGI(TAG, "identity: %s @ %s (token %uB)", s_device_id.c_str(), s_server_url.c_str(),
+             (unsigned)s_access_token.size());
 }
 
 static std::string BuildHello() {
@@ -434,6 +445,9 @@ static std::string BuildHello() {
     cJSON_AddStringToObject(h, "name", kDeviceName);
     cJSON_AddStringToObject(h, "board", "folo-ai-passport");
     cJSON_AddStringToObject(h, "firmware", kFirmware);
+    if (!s_access_token.empty()) {
+        cJSON_AddStringToObject(h, "token", s_access_token.c_str());   // hub 门禁
+    }
 
     cJSON* caps = cJSON_CreateObject();
     cJSON* disp = cJSON_CreateObject();
