@@ -9,6 +9,9 @@
 #include "display/home/home_screen.h"
 #include "display/home/hermes_app.h"
 #include "display/home/idea_app.h"
+#include "display/home/media_app.h"
+#include "display/home/player_app.h"
+#include "display/home/radio_app.h"
 #include "display/home/theme.h"
 #include "display/idle_dim.h"
 #include "esp_lvgl_port.h"
@@ -162,6 +165,30 @@ private:
                     }
                     return;
                 }
+                auto& radioU = RadioApp::Get();
+                if (radioU.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        radioU.HandleKey(0);   // 收音机:音量+
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& mediaU = MediaApp::Get();
+                if (mediaU.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        mediaU.HandleKey(0);   // 播放夹:上一项
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& playerU = PlayerApp::Get();
+                if (playerU.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        playerU.HandleKey(0);   // 播放器:音量+
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
                     ChangeVolume(10);   // 小智对话中
                     return;
@@ -175,8 +202,24 @@ private:
         // UP 长按: APP=退出;主页=切主题
         up->OnLongPress([this]() {
             Application::GetInstance().Schedule([this]() {
+                auto& playerUL = PlayerApp::Get();
+                if (playerUL.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        playerUL.HandleKey(4);   // 播放器:上一曲
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& radioUL = RadioApp::Get();
+                if (radioUL.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        radioUL.HandleKey(3);   // 收音机:上一台
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (HomeScreen::Get().ExitCurrentApp()) {
-                    return;   // 回到极简主页(无文件夹概念)
+                    return;   // 退出(播放器/收音机自动回播放夹,见 home_screen)
                 }
                 const char* tn = theme::cycle();
                 HomeScreen::Get().RebuildTheme();
@@ -204,6 +247,30 @@ private:
                     }
                     return;
                 }
+                auto& radioD = RadioApp::Get();
+                if (radioD.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        radioD.HandleKey(1);   // 收音机:音量-
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& mediaD = MediaApp::Get();
+                if (mediaD.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        mediaD.HandleKey(1);   // 播放夹:下一项
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& playerD = PlayerApp::Get();
+                if (playerD.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        playerD.HandleKey(1);   // 播放器:音量-
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
                     ChangeVolume(-10);   // 小智对话中
                     return;
@@ -217,6 +284,22 @@ private:
         // DOWN 长按: Hermes=取消当前对话;主页=静音
         down->OnLongPress([this]() {
             Application::GetInstance().Schedule([this]() {
+                auto& playerDL = PlayerApp::Get();
+                if (playerDL.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        playerDL.HandleKey(5);   // 播放器:下一曲
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& radioDL = RadioApp::Get();
+                if (radioDL.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        radioDL.HandleKey(4);   // 收音机:下一台
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (IdeaApp::Get().Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                         IdeaApp::Get().HandleKey(5);   // 想法:停止录音
@@ -261,6 +344,30 @@ private:
                     }
                     return;
                 }
+                auto& radioOK = RadioApp::Get();
+                if (radioOK.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        radioOK.HandleKey(2);   // 收音机:播放/停止
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& mediaOK = MediaApp::Get();
+                if (mediaOK.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        mediaOK.HandleKey(2);   // 播放夹:进入选中
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& playerOK = PlayerApp::Get();
+                if (playerOK.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        playerOK.HandleKey(2);   // 播放器:播放/暂停
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
                     ToggleChat();   // 小智对话中:开始/停止
                     return;
@@ -277,6 +384,14 @@ private:
                 if (IdeaApp::Get().Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                         IdeaApp::Get().HandleKey(6);   // 想法:录音
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
+                auto& playerDC = PlayerApp::Get();
+                if (playerDC.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        playerDC.HandleKey(3);   // 播放器:切 tab
                         lvgl_port_unlock();
                     }
                 }

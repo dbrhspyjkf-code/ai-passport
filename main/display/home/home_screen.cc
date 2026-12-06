@@ -8,6 +8,10 @@
 #include "theme.h"
 #include "application.h"
 #include "lunar_calendar.h"
+#include "media_app.h"
+#include "player_app.h"
+#include "radio_app.h"
+#include "material_symbols.h"
 
 #include "esp_lvgl_port.h"
 #include "esp_log.h"
@@ -22,6 +26,7 @@ LV_FONT_DECLARE(font_pixel_clock_20);
 LV_IMAGE_DECLARE(img_wifi);
 LV_IMAGE_DECLARE(img_home_avatar);
 LV_IMAGE_DECLARE(img_home_avatar_blink);
+LV_FONT_DECLARE(font_material_symbols_20_4);
 
 #define C_BG theme::bg()
 #define C_FG theme::fg()
@@ -203,7 +208,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     lv_obj_clear_flag(divider, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_align(divider, LV_ALIGN_BOTTOM_MID, 0, -31);
 
-    // 槽位:0 想法 1 Hermes 2 小智(3 格 32px,40px 间距:x0=(240-112)/2=64)
+    // 槽位:0 想法 1 Hermes 2 小智 3 播放夹(4 格 32px,40px 间距:x0=(240-152)/2=44)
     for (int i = 0; i < kLauncherCount; i++) {
         launcher_items_[i] = lv_obj_create(root_);
         if (launcher_items_[i] == nullptr) { Fail(); return; }
@@ -216,7 +221,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
         lv_obj_set_style_pad_all(launcher_items_[i], 0, 0);
         lv_obj_set_scrollbar_mode(launcher_items_[i], LV_SCROLLBAR_MODE_OFF);
         lv_obj_clear_flag(launcher_items_[i], LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_pos(launcher_items_[i], 64 + i * 40, 248);
+        lv_obj_set_pos(launcher_items_[i], 44 + i * 40, 248);
     }
     {   // 想法图标:灯泡(黄圆+两道底座,全功能版同款)
         if (MkRect(launcher_items_[0], 15, 15, 0xF5C542, 8, 5, 7) == nullptr ||
@@ -235,6 +240,14 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
             MkRect(launcher_items_[2], 3, 3, 0x081120, 18, 12, 1) == nullptr ||
             MkRect(launcher_items_[2], 6, 2, 0x081120, 13, 19, 1) == nullptr) { Fail(); return; }
     }
+    {   // 播放夹图标:♪ 音符(Material Symbols,同全功能版播放夹)
+        lv_obj_t* note = lv_label_create(launcher_items_[3]);
+        if (note == nullptr) { Fail(); return; }
+        lv_obj_set_style_text_font(note, &font_material_symbols_20_4, 0);
+        lv_obj_set_style_text_color(note, lv_color_hex(C_FG), 0);
+        lv_label_set_text(note, MATERIAL_SYMBOLS_MUSIC_NOTE);
+        lv_obj_center(note);
+    }
 
     app_name_label_ = lv_label_create(root_);
     if (app_name_label_ == nullptr) { Fail(); return; }
@@ -250,7 +263,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
 }
 
 void HomeScreen::LauncherHighlight() {
-    static const char* kNames[kLauncherCount] = {"想法", "Hermes", "小智"};
+    static const char* kNames[kLauncherCount] = {"想法", "Hermes", "小智", "播放"};
     for (int i = 0; i < kLauncherCount; i++) {
         if (launcher_items_[i] == nullptr) continue;
         lv_obj_set_style_border_color(launcher_items_[i],
@@ -292,9 +305,12 @@ bool HomeScreen::HandleLauncherKey(int key) {
             sel_ = (sel_ + 1) % kLauncherCount;
             LauncherHighlight();
             return true;
-        case 2:
-            SwitchApp(sel_ == 0 ? 17 : (sel_ == 1 ? 15 : 16));
+        case 2: {
+            // 槽位→APP:想法17 / Hermes15 / 小智16(伪索引) / 播放夹10
+            static const int kSlotApp[kLauncherCount] = {17, 15, 16, 10};
+            SwitchApp(kSlotApp[sel_]);
             return true;
+        }
         default:
             return false;
     }
@@ -319,6 +335,35 @@ void HomeScreen::SwitchApp(int idx) {
         // Reinit 内部 Schedule 若 protocol_ 为空则初始化;随后同队列
         // 的 ToggleChatState(见下)必然在协议就绪后执行(FIFO)。
         EnterXiaozhiChat();
+        return;
+    }
+    // ── 播放家族:10=播放文件夹(夹) 3=音乐播放器 8=收音机(夹的子 APP) ──
+    if (idx == 3 || idx == 8 || idx == 10) {
+        bool alive = idx == 3   ? PlayerApp::Get().Active()
+                   : idx == 8   ? RadioApp::Get().Active()
+                                : MediaApp::Get().Active();
+        if (idx == current_app_ && alive) return;
+        if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+            if (current_app_ == 15) HermesApp::Get().Destroy();
+            if (current_app_ == 17) IdeaApp::Get().Destroy();
+            if (current_app_ == 3 && idx != 3) PlayerApp::Get().Destroy();
+            if (current_app_ == 8 && idx != 8) RadioApp::Get().Destroy();
+            if (current_app_ == 10 && idx != 10) MediaApp::Get().Destroy();
+            // 销毁老 APP → 建立新 APP 全程同锁,无渲染间隙
+            current_app_ = idx;
+            Hide();
+            if (idx == 3) {
+                PlayerApp::Get().Create(lv_screen_active());
+                PlayerApp::Get().Enter();
+            } else if (idx == 8) {
+                RadioApp::Get().Create(lv_screen_active());
+                RadioApp::Get().Enter();
+            } else {
+                MediaApp::Get().Create(lv_screen_active());
+                MediaApp::Get().Enter();
+            }
+            lvgl_port_unlock();
+        }
         return;
     }
     if (idx != 15) return;
@@ -354,10 +399,19 @@ bool HomeScreen::ExitCurrentApp() {
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         if (idx == 15) HermesApp::Get().Destroy();
         if (idx == 17) IdeaApp::Get().Destroy();
-        // 同锁内恢复主页:销毁与 Show 之间不能让 LVGL 渲染,否则露出一帧
-        // 底下的小智空闲页(用户看到的"闪一下小智")
+        if (idx == 3) PlayerApp::Get().Destroy();
+        if (idx == 8) RadioApp::Get().Destroy();
+        if (idx == 10) MediaApp::Get().Destroy();
         current_app_ = -1;
-        Show();
+        if (idx == 3 || idx == 8) {
+            // 播放器/收音机退出→回播放文件夹:嵌套锁(lvgl_port_lock 递归)
+            // 内连续 Hide+建夹,销毁与显示之间无渲染间隙(不闪主页)
+            SwitchApp(10);
+        } else {
+            // 同锁内恢复主页:销毁与 Show 之间不能让 LVGL 渲染,否则露出
+            // 一帧底下的小智空闲页(用户看到的"闪一下小智")
+            Show();
+        }
         lvgl_port_unlock();
     } else {
         current_app_ = -1;

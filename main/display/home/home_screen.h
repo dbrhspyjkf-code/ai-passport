@@ -4,11 +4,14 @@
 //
 // 视觉 = 全功能版老主页移植(2026-12-06):顶栏 WiFi/像素电池、像素头像
 // (10s 眨一次眼)、点阵时钟 + 日期 + 农历、底部启动栏。启动栏只放 3 钮:
-// 想法(17) / Hermes(15) / 小智对话(16,伪索引)。
+// 想法(17) / Hermes(15) / 小智对话(16,伪索引) / 播放夹(10:播放器3+收音机8)。
 // 逻辑 = 分时共存版原样(Hermes 会话拆 MQTT/TLS,退出自动重建;公共 API
 // 与 board/lvgl_display 的契约不变,外部零改动)。
 
 #include <string>
+
+// hermes 服务(Pi 8766)基础 URL:播放器封面等资产走它(全功能版同款)
+#define HOME_AGENDA_BASE_URL "http://192.168.1.200:8766"
 
 #include "lvgl.h"
 
@@ -48,7 +51,7 @@ private:
     const lv_font_t* home_font_ = nullptr;
     HomeScreen() = default;
 
-    static const int kLauncherCount = 3;
+    static const int kLauncherCount = 4;   // 想法/Hermes/小智/播放(夹)
     lv_obj_t* root_ = nullptr;
     lv_obj_t* clock_label_ = nullptr;
     lv_obj_t* date_label_ = nullptr;

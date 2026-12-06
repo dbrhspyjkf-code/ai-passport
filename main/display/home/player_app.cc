@@ -1001,6 +1001,12 @@ void PlayerApp::Leave() {
 void PlayerApp::Destroy() {
     Leave();
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+        // 进度定时器随对象一起删:以前从不删,每开一次播放器多一个每 500ms
+        // 空转的定时器(回调靠 root_==nullptr 才不崩)
+        if (ui_timer_ != nullptr) {
+            lv_timer_delete(ui_timer_);
+            ui_timer_ = nullptr;
+        }
         if (root_ != nullptr) {
             lv_obj_delete(root_);
             root_ = nullptr;
