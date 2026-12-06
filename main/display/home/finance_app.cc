@@ -1,14 +1,15 @@
 // finance_app.cc —— 金融 APP 实现。
-// 后台 task 顺序拉取三个端点(每 tab 一次 HTTP),完成后 UI 持锁重建列表。
+// 后台 poller task 一轮内顺序拉取三个端点(每 tab 一次 HTTP),三个都拉完
+// 再持锁换入数据、重建列表一次。解析走 finance_parse.h(零树,不建 cJSON)。
 #include "theme.h"
 #include "finance_app.h"
 
 #include <cstdio>
 #include <cstring>
 
-#include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
 
@@ -43,92 +44,89 @@ FinanceApp& FinanceApp::Get() {
     return instance;
 }
 
-void FinanceApp::RefreshTab(int tab) {
-    if (root_ == nullptr) return;   // APP 已销毁,Poller 调用直接跳过
-    static const bool kPortfolioStyle[3] = {false, true, false};
-    std::vector<Item> out;
-    FetchJsonArray(kBaseUrls[tab], &out, kPortfolioStyle[tab]);
-    bool ok = !out.empty();
-    ESP_LOGI(TAG, "tab %d(%s): %s", tab, kTabNames[tab], ok ? "OK" : "失败");
-    if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
-        if (ok) {
-            data_[tab] = out;
-            tab_failed_[tab] = false;
-        } else {
-            tab_failed_[tab] = true;
-        }
-        // 数据到达即重建(不要求 APP 打开):进入时看到的总是最新内容
-        if (current_tab_ == tab) RebuildList();
-        lvgl_port_unlock();
-    }
+// 拉取失败日志统一带堆水位:C3 上拉取失败几乎都是堆不够或太碎
+static void LogFail(const char* what, const char* url) {
+    const char* leaf = strrchr(url, '/');
+    ESP_LOGW(TAG, "%s: %s (free=%u largest=%u)", what, leaf ? leaf + 1 : url,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
 }
 
-bool FinanceApp::FetchJsonArray(const char* url, std::vector<Item>* out, bool portfolio_style) {
-    char* body = poller_http::body;   // 仅 poller 任务调用(RefreshTab←AgendaService::Poll),串行安全
-    const size_t kBodyCap = sizeof(poller_http::body);
+void FinanceApp::RefreshAll() {
+    if (root_ == nullptr) return;   // APP 已销毁,Poller 调用直接跳过
+    static const bool kPortfolioStyle[3] = {false, true, false};
+    std::vector<FinItem> got[3];
+    bool ok[3] = {false, false, false};
+    for (int tab = 0; tab < 3; tab++) {
+        if (tab > 0) vTaskDelay(pdMS_TO_TICKS(200));   // 各请求间让堆呼吸(poller 惯例)
+        ok[tab] = FetchItems(kBaseUrls[tab], &got[tab], kPortfolioStyle[tab]);
+        ESP_LOGI(TAG, "tab %d(%s): %s (%d items)", tab, kTabNames[tab],
+                 ok[tab] ? "OK" : "失败", (int)got[tab].size());
+    }
+    if (!lvgl_port_lock(pdMS_TO_TICKS(1000))) return;
+    // 拉取的这几秒里用户可能已退出 APP(对象已销毁):持锁后复查再碰 UI
+    if (root_ != nullptr) {
+        for (int tab = 0; tab < 3; tab++) {
+            if (ok[tab]) {
+                data_[tab].swap(got[tab]);   // swap:旧数据留到锁外释放
+                tab_failed_[tab] = false;
+            } else {
+                tab_failed_[tab] = true;
+            }
+        }
+        // 数据到达即重建:进入时/切页时看到的总是最新内容
+        RebuildList();
+    }
+    lvgl_port_unlock();
+}
+
+bool FinanceApp::FetchItems(const char* url, std::vector<FinItem>* out, bool portfolio_style) {
+    char* body = poller_http::body;   // 仅 poller 任务调用(RefreshAll←AgendaService::Poll),串行安全
+    const int kBodyCap = (int)sizeof(poller_http::body);
     int len = 0;
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.method = HTTP_METHOD_GET;
     cfg.timeout_ms = 10000;
-    cfg.buffer_size = 2048;
+    // 收包缓冲 512 即可(响应头 ~230B;正文经它中转读进 body)。默认 2048 要
+    // 一整块 2KB 连续堆,堆碎时 init 直接失败、请求都发不出去(2026-12-06
+    // 排查"自选/市场拉取失败":服务端只收到指数一个请求)。
+    cfg.buffer_size = 512;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     bool ok = false;
-    if (client != nullptr) {
-        if (esp_http_client_open(client, 0) == ESP_OK) {
+    if (client == nullptr) {
+        LogFail("http init NULL", url);
+    } else {
+        esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            char what[48];
+            snprintf(what, sizeof(what), "open fail %s", esp_err_to_name(err));
+            LogFail(what, url);
+        } else {
             esp_http_client_fetch_headers(client);
             int n;
             while ((n = esp_http_client_read(client, body + len, kBodyCap - len - 1)) > 0) {
                 len += n;
-                if (len >= (int)kBodyCap - 1) break;
+                if (len >= kBodyCap - 1) break;
             }
             body[len] = '\0';
-            if (esp_http_client_get_status_code(client) == 200 && len > 0) ok = true;
+            int status = esp_http_client_get_status_code(client);
+            if (status == 200 && len > 0) {
+                ok = true;
+            } else {
+                char what[32];
+                snprintf(what, sizeof(what), "http %d len=%d", status, len);
+                LogFail(what, url);
+            }
         }
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
     }
     if (!ok) return false;
-
-    cJSON* root = cJSON_Parse(body);
-    if (root == nullptr) return false;
-    out->clear();
-    cJSON* arr = portfolio_style ? cJSON_GetObjectItem(root, "items")
-                                 : cJSON_GetObjectItem(root, "items");
-    if (cJSON_IsArray(arr)) {
-        cJSON* it = nullptr;
-        cJSON_ArrayForEach(it, arr) {
-            Item item;
-            auto str_field = [&](const char* k) -> const char* {
-                cJSON* v = cJSON_GetObjectItem(it, k);
-                return cJSON_IsString(v) && v->valuestring ? v->valuestring : nullptr;
-            };
-            auto num_field = [&](const char* k) -> double {
-                cJSON* v = cJSON_GetObjectItem(it, k);
-                return cJSON_IsNumber(v) ? v->valuedouble : 0.0;
-            };
-            if (portfolio_style) {
-                const char* name = str_field("name");
-                if (name == nullptr) continue;
-                item.name = name;
-                char price[24];
-                snprintf(price, sizeof(price), "%.2f", num_field("price"));
-                item.value = price;
-                item.pct = (float)num_field("chg");
-            } else {
-                const char* name = str_field("name");
-                if (name == nullptr) continue;
-                item.name = name;
-                const char* val = str_field("price");
-                if (val == nullptr) val = str_field("value");
-                item.value = val ? val : "";
-                item.pct = (float)num_field("pct");
-                if (item.pct == 0.0f) item.pct = (float)num_field("chg");
-            }
-            out->push_back(item);
-        }
+    if (!FinanceParseItems(body, portfolio_style, out)) {
+        LogFail("parse fail", url);
+        return false;
     }
-    cJSON_Delete(root);
     return true;
 }
 
@@ -193,21 +191,35 @@ void FinanceApp::SelectTab(int idx) {
 }
 
 void FinanceApp::RebuildList() {
-    if (list_box_ == nullptr) return;
+    if (root_ == nullptr || list_box_ == nullptr) return;
     ESP_LOGI(TAG, "rebuild: tab=%d items=%d", current_tab_,
              (int)data_[current_tab_].size());
     lv_obj_clean(list_box_);
     auto& items = data_[current_tab_];
     if (items.empty()) {
         lv_obj_t* empty = lv_label_create(list_box_);
+        if (empty == nullptr) return;   // 堆不足:留空,下次重建再试
         lv_obj_set_style_text_font(empty, list_font_, 0);
         lv_obj_set_style_text_color(empty, lv_color_hex(C_DIM), 0);
         lv_label_set_text(empty, tab_failed_[current_tab_] ? "获取失败 · OK 重试" : "加载中…");
         return;
     }
+    // 护栏(2026-12-06 实锤):行对象都是几百字节的小分配,会把最大连续块
+    // 切碎——小智 MQTT 的 TLS 写缓冲要一整块 4.4KB,自选 15 行画满后它拿
+    // 不到就断线(重连要 4.8KB,更难)。建列表前先扣住一块 4.6KB,画完再还,
+    // 给它留位;扣不到(堆已碎)则空闲低于 6KB 就不再加行。
+    void* keep = heap_caps_malloc(4608, MALLOC_CAP_DEFAULT);
+    const uint32_t kMinFree = keep != nullptr ? 2560 : 6144;
+    int built = 0;
+    bool truncated = false;
     for (auto& it : items) {
+        if (heap_caps_get_free_size(MALLOC_CAP_DEFAULT) < kMinFree) {
+            truncated = true;   // 堆太低:画出多少算多少,不跟小智抢内存
+            break;
+        }
         // 双行卡片(flex 排版):第一行名称;第二行价格+涨跌
         lv_obj_t* row = lv_obj_create(list_box_);
+        if (row == nullptr) { truncated = true; break; }
         lv_obj_set_size(row, LV_HOR_RES - 16, 24);
         lv_obj_set_style_pad_all(row, 0, 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
@@ -219,6 +231,7 @@ void FinanceApp::RebuildList() {
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t* name = lv_label_create(row);
+        if (name == nullptr) { truncated = true; break; }
         lv_obj_set_style_text_font(name, list_font_, 0);
         lv_obj_set_style_text_color(name, lv_color_hex(C_FG), 0);
         lv_label_set_text(name, it.name.c_str());
@@ -227,6 +240,7 @@ void FinanceApp::RebuildList() {
         lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
 
         lv_obj_t* val = lv_label_create(row);
+        if (val == nullptr) { truncated = true; break; }
         lv_obj_set_style_text_font(val, list_font_, 0);
         lv_obj_set_style_text_color(val, lv_color_hex(C_FG), 0);
         lv_label_set_text(val, it.value.c_str());
@@ -235,11 +249,20 @@ void FinanceApp::RebuildList() {
         char pctbuf[16];
         snprintf(pctbuf, sizeof(pctbuf), "%+.2f%%", it.pct);
         lv_obj_t* pct = lv_label_create(row);
+        if (pct == nullptr) { truncated = true; break; }
         lv_obj_set_style_text_font(pct, list_font_, 0);
         lv_obj_set_style_text_color(pct, lv_color_hex(
             it.pct > 0 ? C_UP : (it.pct < 0 ? C_DOWN : C_DIM)), 0);
         lv_label_set_text(pct, pctbuf);
         lv_obj_align(pct, LV_ALIGN_RIGHT_MID, 0, 0);
+        ++built;
+    }
+    if (keep != nullptr) heap_caps_free(keep);
+    if (truncated) {
+        ESP_LOGW(TAG, "list truncated: %d/%d items (free=%u largest=%u)", built,
+                 (int)items.size(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
     }
 }
 
@@ -266,6 +289,9 @@ void FinanceApp::Destroy() {
         if (root_ != nullptr) {
             lv_obj_delete(root_);   // 递归删子对象
             root_ = nullptr;
+            // 子对象已随 root_ 销毁:清引用,防 poller 侧晚到的重建用上悬空指针
+            list_box_ = nullptr;
+            for (int i = 0; i < 3; i++) tab_labels_[i] = nullptr;
         }
         lvgl_port_unlock();
     }
@@ -318,5 +344,3 @@ void FinanceApp::HandleKey(Key key) {
             break;
     }
 }
-
-

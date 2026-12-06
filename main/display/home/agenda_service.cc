@@ -41,7 +41,7 @@ bool AgendaService::Poll() {
         cfg.url = url_.c_str();
         cfg.method = HTTP_METHOD_GET;
         cfg.timeout_ms = 8000;
-        cfg.buffer_size = 2048;
+        cfg.buffer_size = 512;   // 响应 ~390B/头 ~230B:512 足够,默认 2048 要整块 2KB 连续堆
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         bool ok = false;
         bool has_next = false;
@@ -109,9 +109,7 @@ bool AgendaService::Poll() {
         }
     }
 
-    // 金融三 tab 同源(hermes):无论 agenda 成败都拉取
-    for (int tab = 0; tab < 3; tab++) {
-        FinanceApp::Get().RefreshTab(tab);
-    }
+    // 金融三 tab 同源(hermes):无论 agenda 成败都拉取(内部三个拉完才画列表)
+    FinanceApp::Get().RefreshAll();
     return agenda_ok;
 }

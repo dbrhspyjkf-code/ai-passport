@@ -156,16 +156,22 @@ void Poller::Loop() {
         }
         uint32_t now = now_min();
         Beat();
-        ESP_LOGI(TAG, "round start (t=%us, refresh=%d)", (unsigned)(esp_timer_get_time() / 1000000ULL),
-                 (int)refresh_now_.load());
         // 2026-11-02: 各服务间加 200ms 间隔 + 低内存防护栏
         // 实锤: 连续 HTTP 挤压堆 → LVGL 画字形临时缓冲分配失败 → bad_alloc abort
         auto heap_guard = []() -> bool {
             return heap_caps_get_free_size(MALLOC_CAP_DEFAULT) > 12288;   // <12KB 跳过
         };
-        // agenda + 金融:每轮(5 分钟)都刷新
-        Beat();
-        bool agenda_ok = AgendaService::Get().Poll();   // 内含金融三 tab
+        // agenda + 金融:每轮(5 分钟)都刷新。2026-12-06 起同受防护栏约束:
+        // 金融列表画满后空闲堆只剩 ~11KB,这时再起一轮 HTTP 会占掉留给小智
+        // TLS 写缓冲(整块 4.4KB)的空间 → MQTT 断线且重连(4.8KB)不上。
+        // 跳过算本轮失败:30 秒后再试,内存回来(退出金融)即恢复。
+        bool agenda_ok = false;
+        if (heap_guard()) {
+            ESP_LOGI(TAG, "round start (t=%us, refresh=%d)", (unsigned)(esp_timer_get_time() / 1000000ULL),
+                     (int)refresh_now_.load());
+            Beat();
+            agenda_ok = AgendaService::Get().Poll();   // 内含金融三 tab
+        }
         last_round = now;
         vTaskDelay(pdMS_TO_TICKS(200));   // 让堆呼吸
 
