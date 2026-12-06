@@ -681,13 +681,33 @@ static void HermesNetTask(void* arg) {
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
 
+    // 会话准入门槛:异常碎片化的堆上带病开会话,TTS 流一来就会 operator new
+    // 抛 bad_alloc → abort 重启(2026-12-06"查询系统状态"实锤:free=13280/
+    // largest=2944 进场,环降档挤进去,tts start 即崩)。连不上也能活,分配
+    // 抛异常活不了——堆不达标就拒绝开会话,请用户重启恢复。
+    bool refused = false;
+    {
+        uint32_t fr = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+        uint32_t lg = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
+        if (fr < 14000 || lg < 4096) {
+            ESP_LOGE(TAG, "heap too fragmented for a session (free=%u largest=%u), refusing",
+                     (unsigned)fr, (unsigned)lg);
+            SetNote("内存不足 · 重启后恢复", 8);
+            AudioService::SetInputTap(nullptr);
+            Application::GetInstance().GetAudioService().ForceInputActive(false);
+            s_stop.store(true);   // spk 任务据此退出,环走下方统一清理
+            s_state.store(H_OFF);
+            refused = true;
+        }
+    }
+
     const char* urls[2] = {s_server_url.c_str(), kFallbackUrl};
     int url_idx = 0;
     if (s_server_url == kFallbackUrl) {
         urls[0] = kFallbackUrl;
         urls[1] = kDefaultUrl;
     }
-    while (!s_stop.load()) {
+    while (!s_stop.load() && !refused) {
         // 每轮重试补环:协议拆除/接口任务退净/轮询任务退出都会还堆,
         // 回来就补上(进入会话头几秒堆在谷底,一次失败很常见)
         if ((s_mic_ring == nullptr || s_spk_ring == nullptr) &&
