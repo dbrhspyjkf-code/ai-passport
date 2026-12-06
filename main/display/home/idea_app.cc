@@ -1205,7 +1205,8 @@ void IdeaApp::RefreshUi() {
 void IdeaApp::StartSession() {
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     Application::GetInstance().ResetProtocol();
-    Application::GetInstance().GetAudioService().ReleaseRadioMemory();
+    // 解码器改常驻(56ae3da 同款,menu-home v6):碎堆上释放后 18.4K 连续
+    // 块永远建不回(实测 decoder precreated: FAILED),小智 TTS 会哑
     AudioService::SetInputTap(&IdeaMicTap);
     if (s_ring == nullptr) {
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);

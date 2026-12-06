@@ -1083,6 +1083,17 @@ void HermesApp::StopSession() {
 }
 
 // ── 对讲控制 ──
+// 开麦错峰定时器(0aca870 同款移植,menu-home v6):StartTalk 瞬间的麦克风
+// 重开(I2S disable/enable+ES8311 I2C)与 WiFi 发送同刻互踩会打死 TX——
+// audio.start 先干净发出,开麦延迟 300ms。多 APP 轮用后 RX DMA 状态churn
+// 更频繁,此雷命中率越高。
+static esp_timer_handle_t s_mic_arm_timer = nullptr;
+static void MicArmTimerCb(void*) {
+    if (s_mic_open.load() && !s_stop.load()) {
+        Application::GetInstance().GetAudioService().ForceInputActive(true);
+    }
+}
+
 static void StartTalk() {
     if (s_state.load() != H_READY && s_state.load() != H_THINKING &&
         s_state.load() != H_SPEAKING) return;
@@ -1113,14 +1124,26 @@ static void StartTalk() {
              "\"rate\":16000,\"format\":\"pcm16\",\"mode\":\"tap\"}",
              (unsigned long)uid, (int)sid);
     EnqueueText(msg);
-    // 无唤醒词模型:输入任务默认挂起,录音期强制读麦(tap 才有数据)
-    Application::GetInstance().GetAudioService().ForceInputActive(true);
+    // 无唤醒词模型:输入任务默认挂起,录音期强制读麦(tap 才有数据)。
+    // 开麦(重开风暴)延迟 300ms 错峰——见 s_mic_arm_timer 注释。
+    if (s_mic_arm_timer == nullptr) {
+        const esp_timer_create_args_t t = {
+            .callback = MicArmTimerCb, .arg = nullptr, .name = "hermes_mic_arm"};
+        esp_timer_create(&t, &s_mic_arm_timer);
+    }
+    if (s_mic_arm_timer != nullptr) {
+        esp_timer_stop(s_mic_arm_timer);   // 快速连按防重入
+        esp_timer_start_once(s_mic_arm_timer, 300 * 1000);
+    } else {
+        Application::GetInstance().GetAudioService().ForceInputActive(true);
+    }
     s_state.store(H_RECORDING);
     ESP_LOGI(TAG, "talk start uid=%lu sid=%d", (unsigned long)uid, (int)sid);
 }
 
 static void StopTalk(bool send) {
     if (!s_mic_open.exchange(false)) return;
+    if (s_mic_arm_timer != nullptr) esp_timer_stop(s_mic_arm_timer);
     Application::GetInstance().GetAudioService().ForceInputActive(false);
     uint32_t dur = now_ms() - s_rec_start_ms;
     s_mic_dur_ms.store(dur);
