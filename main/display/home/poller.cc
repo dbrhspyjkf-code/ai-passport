@@ -251,6 +251,12 @@ void Poller::Loop() {
 
 void Poller::Start() {
     if (running_.load()) return;
+    // 配置默认值(2026-12-06 结构解法后 PollerConfig 无人调:poller 由 APP
+    // 按需 Start,配置在这里兜底;天气 240min 触发轮内年龄门)
+    if (s_weather_url.empty()) {
+        PollerConfig(WEATHER_API_URL, 240, HOME_AGENDA_BASE_URL, 5,
+                     HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
+    }
     // 把配置传导给各服务实例(否则其 URL/key 为空,请求全部无效)
     WeatherService::Get().Start(s_weather_url, s_weather_interval);
     AgendaService::Get().Start(s_agenda_url, s_agenda_interval);

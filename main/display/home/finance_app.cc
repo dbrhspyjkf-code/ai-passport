@@ -269,7 +269,9 @@ void FinanceApp::Enter() {
         }
         lvgl_port_unlock();
     }
-    // 数据由统一轮询 task 常驻维护,进入即显示缓存并请求立即刷新
+    // 数据按需拉取(2026-12-06 结构解法):打开才 Start 跑一轮,离开 Stop
+    // 归还 5K 栈。天气/新股等年龄门在轮内各自把关。
+    Poller::Get().Start();
     Poller::Get().RequestRefresh();
 }
 
@@ -288,6 +290,7 @@ void FinanceApp::Destroy() {
 }
 
 void FinanceApp::Leave() {
+    Poller::Get().Stop();   // 离开即停:这一轮跑完任务自删,栈归还堆
     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
         if (root_ != nullptr && active_) {
             lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);

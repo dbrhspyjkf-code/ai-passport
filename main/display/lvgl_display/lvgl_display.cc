@@ -248,47 +248,11 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
     //   播放器(内存大户,自握网络) → Stop
     //   方块/计时/答案(不用网也不依赖 poller) → Pause:停掉后台 HTTP 竞争
     //   金融/邮件(数据来自 poller)/主页 → 正常运行
-    {
-        // PollerConfig 必须先于任何 Start():本仲裁块可能早于主页创建执行
-        // Start(),而 Start() 会把配置传导给各服务;空配置一旦传导,主页创建
-        // 时的 Start() 会因任务已运行而跳过,合法 URL 永远进不去。
-        static bool s_poller_configured = false;
-        if (!s_poller_configured) {
-            PollerConfig(WEATHER_API_URL, 240,
-                         HOME_AGENDA_BASE_URL, 5,
-                         HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
-            s_poller_configured = true;
-        }
-        bool now_idle = (app.GetDeviceState() == kDeviceStateIdle);
-        // 息屏联动:黑屏期间主页没人看,轮询整停(释放 5K 栈,整夜不再有
-        // HTTP churn=碎片化+耗电);唤醒沿立即补刷一轮
-        static bool s_prev_screen_off = false;
-        bool screen_off = IdleDim::Get().ScreenOff();
-        bool woke = s_prev_screen_off && !screen_off;
-        s_prev_screen_off = screen_off;
-        if (woke) {
-            Poller::Get().RequestRefresh();   // 亮屏即刷新,数据不显旧
-        }
-
-        // 闲置 2 分钟自动降亮度(1Hz 推进;按键按下会立即唤醒)
-        IdleDim::Get().Tick();
-        bool player_on = PlayerApp::Get().Active();
-        bool radio_on = RadioApp::Get().Active();   // 收音机=内存+网络大户,同播放器处理
-        // Hermes/想法:会话内已拆小智协议,后台 poller 再抢堆/TLS 会挤占
-        // 录音上传与流式播放——同播放器处理,整停
-        bool voice_app_on = HermesApp::Get().Active() || IdeaApp::Get().Active();
-        bool quiet_app_on = TetrisApp::Get().Active() || AnswerApp::Get().Active();
-        auto& poller = Poller::Get();
-        if (!now_idle || screen_off || player_on || radio_on || voice_app_on) {
-            poller.Stop();
-        } else if (quiet_app_on) {
-            poller.Start();   // Stop 后可能处于停止态,先确保任务在(幂等)
-            poller.Pause();
-        } else {
-            poller.Start();   // 幂等:已运行则直接返回
-            poller.Resume();
-        }
-    }
+    // 2026-12-06 结构解法:主页数据行(天气/行程/新股)已删,poller 不再有
+    // 自动仲裁/启停——完全按需:打开金融/OrangePi/健康/双色球时由 APP 自己
+    // Start(拉完一轮即停,见 poller.cc 触发式等待),息屏/闲置无任何后台。
+    // 闲置 2 分钟自动降亮度(1Hz 推进;按键按下会立即唤醒)
+    IdleDim::Get().Tick();
     if (app.GetDeviceState() == kDeviceStateIdle) {
         // 收音机播放期间跳过主页时钟/天气刷新:分钟时钟改字触发像素
         // 字形渲染(flash XIP),与音频流 DMA 缓存争抢曾致 taskLVGL
@@ -320,10 +284,7 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
                 home_screen_->Create(lv_screen_active(),
                                      static_cast<LvglTheme*>(current_theme_)->text_font()->font());
                 // 其余 6 个 APP 懒创建(首次进入时),减少常驻 LVGL 内存
-                // 主页就绪后启动统一轮询(天气/GLM 用量/行程提醒/金融三 tab)
-                PollerConfig(WEATHER_API_URL, 240, HOME_AGENDA_BASE_URL, 5,
-                             HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
-                Poller::Get().Start();
+                // (轮询已废:主页数据行删了,poller 由金融等 APP 打开时按需启停)
                 SystemInfo::PrintMemoryMap("home created");
             }
             home_screen_->Show();

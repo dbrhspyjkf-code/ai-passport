@@ -12,6 +12,7 @@
 #include "esp_lvgl_port.h"
 
 #include "opi_service.h"
+#include "poller.h"
 
 LV_FONT_DECLARE(font_home_cn_16);
 
@@ -217,6 +218,7 @@ void OpiApp::Enter() {
         Render();
         // 打开即拉一份新鲜的(缓存仅用于瞬时展示,避免白屏等待)
         OpiService::Get().RequestNow();
+        Poller::Get().Start();   // force 标记要靠一轮来消费
         if (!OpiService::Get().Valid()) {
             lv_obj_move_foreground(state_label_);   // 进度条重建会盖住提示,先置顶
             lv_label_set_text(state_label_, "获取中…");
@@ -227,6 +229,7 @@ void OpiApp::Enter() {
 }
 
 void OpiApp::Leave() {
+    Poller::Get().Stop();
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         active_ = false;
         if (sync_timer_ != nullptr) lv_timer_pause(sync_timer_);

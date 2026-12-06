@@ -164,24 +164,10 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
         lv_timer_set_period(t, self->blink_closed_ ? 150 : 10000);
     }, 10000, this);
 
-    // ---- 新股申购(5 分钟节奏;hermes /stocks/ipo) ----
-    ipo_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(ipo_label_, &font_home_cn_16, 0);
-    lv_obj_set_style_text_color(ipo_label_, lv_color_hex(C_FG), 0);
-    lv_label_set_text(ipo_label_, "OPi …");
-    lv_obj_align(ipo_label_, LV_ALIGN_TOP_LEFT, 8, 166);
-
-    // ---- GLM 下方:最近的提醒/行程(hermes /agenda) ----
-    // 动态中文文本:全量中文字体(1bpp 16px GB2312 子集不会缺字)
-    agenda_label_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(agenda_label_, &font_home_cn_16, 0);
-    lv_obj_set_style_text_color(agenda_label_, lv_color_hex(C_FG), 0);
-    lv_label_set_text(agenda_label_, "");
-    lv_obj_set_width(agenda_label_, LV_HOR_RES - 16);
-    lv_label_set_long_mode(agenda_label_, LV_LABEL_LONG_WRAP);
-    lv_obj_align(agenda_label_, LV_ALIGN_TOP_LEFT, 8, 186);
-
-    // ---- 右栏:点阵时钟 + 日期 + 农历 + 位置 + 天气 ----
+    // ---- 右栏:点阵时钟 + 日期 + 农历 ----
+    // (2026-12-06 结构解法:天气/行程/新股三行数据已删——它们是后台轮询
+    //  唯一存在的理由;删掉后 poller 完全按需(打开金融等 APP 才起,拉完
+    //  即停),全量版堆回到专用版量级。行情/行程数据在各自的 APP 里看。)
     clock_label_ = lv_label_create(root_);
     lv_obj_set_style_text_font(clock_label_, &font_pixel_clock_20, 0);
     lv_obj_set_style_text_color(clock_label_, lv_color_hex(C_FG), 0);
@@ -199,12 +185,6 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* font) {
     lv_obj_set_style_text_color(lunar_label_, lv_color_hex(C_FG), 0);
     lv_label_set_text(lunar_label_, "");
     lv_obj_align(lunar_label_, LV_ALIGN_TOP_MID, 53, 88);
-
-    weather_line1_ = lv_label_create(root_);
-    lv_obj_set_style_text_font(weather_line1_, &font_home_small_16, 0);
-    lv_obj_set_style_text_color(weather_line1_, lv_color_hex(C_FG), 0);
-    lv_label_set_text(weather_line1_, "");
-    lv_obj_align(weather_line1_, LV_ALIGN_TOP_MID, 53, 110);
 
     // ---- 底部:APP 启动栏(图标在横线上方,名字+提示在横线下方) ----
     lv_obj_t* divider = lv_obj_create(root_);
@@ -527,8 +507,6 @@ void HomeScreen::RebuildTheme() {
         app_name_label_ = nullptr;
         for (int i = 0; i < kLauncherCount; i++) launcher_items_[i] = nullptr;
         battery_text_ = nullptr; battery_frame_ = nullptr; battery_fill_ = nullptr;
-        weather_line1_ = nullptr;
-        ipo_label_ = nullptr; agenda_label_ = nullptr;
         avatar_img_ = nullptr;
         visible_ = false;
         current_app_ = -1;
@@ -598,30 +576,7 @@ void HomeScreen::RefreshClock() {
         SetLabelIfChanged(lunar_label_, "");
     }
 
-    // 天气单行:温度 天气 湿度(无数据时提示)
-    WeatherSnapshot w = WeatherService::Get().Snapshot();
-    if (w.valid) {
-        snprintf(buf, sizeof(buf), "%d° %s %d%%", w.temperature_c,
-                 w.condition_cn, w.humidity_pct);
-        SetLabelIfChanged(weather_line1_, buf);
-    } else {
-        SetLabelIfChanged(weather_line1_, "天气获取中…");
-    }
-
-    // 新股申购(无数据隐藏)
-    {
-        const char* ipo = IpoService::Get().Text();
-        if (ipo != nullptr && ipo[0] != '\0') {
-            SetLabelIfChanged(ipo_label_, ipo);
-            lv_obj_clear_flag(ipo_label_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(ipo_label_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-
-    // 最近的提醒/行程
-    std::string agenda = AgendaService::Get().Text();
-    SetLabelIfChanged(agenda_label_, agenda.c_str());
+/** 天气/新股/行程三行已随结构解法移除(数据在各自 APP 里看)。 */
 }
 
 void HomeScreen::RefreshBattery(int level, bool charging) {

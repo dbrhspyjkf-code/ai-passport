@@ -82,8 +82,6 @@ private:
     lv_obj_t* battery_text_ = nullptr;    // "70%"(含充电 + 后缀)
     lv_obj_t* battery_frame_ = nullptr;   // 像素电池外框
     lv_obj_t* battery_fill_ = nullptr;    // 电量填充(宽度按百分比)
-    lv_obj_t* weather_line1_ = nullptr;   // 温度 + 天气 + 湿度
-    lv_obj_t* ipo_label_ = nullptr;       // 新股申购
-    lv_obj_t* agenda_label_ = nullptr;    // 最近的提醒/行程文本
+
     bool visible_ = false;
 };

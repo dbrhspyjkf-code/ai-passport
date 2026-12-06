@@ -10,6 +10,7 @@
 #include "esp_lvgl_port.h"
 
 #include "health_service.h"
+#include "poller.h"
 
 LV_FONT_DECLARE(font_home_cn_16);
 
@@ -186,6 +187,7 @@ void HealthApp::Enter() {
         seen_version_ = HealthService::Get().Version();
         Render();
         HealthService::Get().RequestNow();
+        Poller::Get().Start();
         if (!HealthService::Get().Valid()) lv_label_set_text(state_label_, "获取中…");
         if (sync_timer_ != nullptr) lv_timer_resume(sync_timer_);
         lvgl_port_unlock();
@@ -193,6 +195,7 @@ void HealthApp::Enter() {
 }
 
 void HealthApp::Leave() {
+    Poller::Get().Stop();
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         active_ = false;
         if (sync_timer_ != nullptr) lv_timer_pause(sync_timer_);
