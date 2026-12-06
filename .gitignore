@@ -25,3 +25,5 @@ mmap_generate_*.h
 
 # 想法云 token(私有)
 main/display/home/idea_token.h
+# hermes hub 门禁 token(私有,菜单版回刷补丁用)
+main/display/home/hermes_token.h
