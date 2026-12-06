@@ -93,10 +93,12 @@ static constexpr const char* kFallbackUrl = "ws://192.168.1.200:8765/gadget";
 static constexpr const char* kLegacyLanUrl = kFallbackUrl;   // 12-06 前的旧默认
 static constexpr const char* kDeviceName = "AI Passport";
 static constexpr const char* kFirmware = "1.0.0";
-static constexpr int kMicRingCap = 8192;   // 2 的幂;256ms @16k mono(上限)
-static constexpr int kSpkRingCap = 8192;   // 256ms;服务端按实时节奏下发(上限)
-// 实际容量阶梯 8192→4096:碎堆 largest 常 ~8-9K,8192 差一点分不到
-// (idea 2026-12-06 实锤);4096=128ms,服务端/麦克风都按实时节奏,够用
+static constexpr int kMicRingCap = 4096;   // 2 的幂;128ms @16k mono(上限)
+static constexpr int kSpkRingCap = 4096;   // 128ms;服务端按实时节奏下发(上限)
+// 阶梯上限 4096 起(2026-12-06 三次实锤:hermes UI ~9.6K 铺完最大块只剩
+// ~3.5-9K,8192 环把它吃穿后 largest 必掉到 3584 被准入门槛拦下=用户
+// 每次"内存不足")。4096=128ms,麦克风 10ms 一推、服务端按实时节奏下发,
+// 想法录音同规格已实测完全可用;不够时降 2048(64ms)。
 static int s_mic_ring_cap = kMicRingCap;
 static int s_spk_ring_cap = kSpkRingCap;
 static constexpr size_t kMicFrameBytes = 1280;  // 40ms @16kHz PCM16
@@ -631,9 +633,9 @@ static void HermesSpkTask(void* arg) {
 // WS 缓冲)。退出→快速重进的窗口里协议还没拆完/接口任务还没退净,堆正处
 // 谷底,一次分配失败很常见——失败不致命,调用方每轮重试,堆回来环就回来。
 static bool EnsureHermesRings() {
-    for (int cap : {kMicRingCap, 4096, 2048}) {
+    for (int cap : {kMicRingCap, 2048}) {
         if (s_mic_ring != nullptr) break;
-        int reserve = cap >= 8192 ? 10240 : (cap >= 4096 ? 8192 : 6144);
+        int reserve = cap >= 4096 ? 8192 : 6144;
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
         if (free_now - cap < reserve) continue;
         s_mic_ring = (uint8_t*)malloc(cap);
@@ -642,9 +644,9 @@ static bool EnsureHermesRings() {
             ESP_LOGI(TAG, "mic ring %dB", cap);
         }
     }
-    for (int cap : {kSpkRingCap, 4096, 2048}) {
+    for (int cap : {kSpkRingCap, 2048}) {
         if (s_spk_ring != nullptr) break;
-        int reserve = cap >= 8192 ? 10240 : (cap >= 4096 ? 8192 : 6144);
+        int reserve = cap >= 4096 ? 8192 : 6144;
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
         if (free_now - cap < reserve) continue;
         s_spk_ring = (uint8_t*)malloc(cap);
