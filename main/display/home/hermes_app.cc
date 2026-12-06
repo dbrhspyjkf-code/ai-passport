@@ -6,7 +6,7 @@
 //
 // C3 资源纪律(全部为实测教训):
 //   - 会话期单住户:ResetProtocol 拆 MQTT/TLS(15-25K)+ReleaseRadioMemory(opus 解码器)
-//     +Poller Stop;退出后延时恢复(等任务退净,见 restore_timer_)
+//     +Poller Stop;退出后 RequestProtocolRestore(Application 主任务等任务退净再恢复)
 //   - LVGL 对象 5 个,文本只 set_text(渲染大坑:出生后改宽度不渲染)
 //   - 任务栈 net=4096/spk=3072(radio_stream 同级);环 8K×2 且堆不足则不分配
 //   - Destroy 不等任务(持 LVGL 锁等待会饿死 taskLVGL);任务自退后 free 环
@@ -597,10 +597,15 @@ static void HermesNetTask(void* arg) {
     uint32_t backoff_ms = 2000;
     ESP_LOGI(TAG, "net task started -> %s", s_server_url.c_str());
 
-    // 环在本任务分配/释放(生命周期单一);等协议拆除落地再分配
-    // 大块(radio 同款错峰)。不能放 StartSession:它在 LVGL 锁内调用,
-    // vTaskDelay 会冻屏。
-    for (int w = 0; w < 6 && !s_stop.load(); ++w) vTaskDelay(pdMS_TO_TICKS(100));
+    // 环在本任务分配/释放(生命周期单一);等协议真的拆完再分配大块——
+    // ResetProtocol 是投递到主任务的,不是同步的。以前固定等 600ms 靠猜,
+    // 猜早了环分不到,就是"内存不足,语音不可用"。不能放 StartSession:
+    // 它在 LVGL 锁内调用,vTaskDelay 会冻屏。
+    for (int w = 0; w < 60 && !s_stop.load() &&
+                     !Application::GetInstance().ProtocolReleased();
+         ++w) {
+        vTaskDelay(pdMS_TO_TICKS(50));   // 通常几十 ms 拆完;最多等 3s
+    }
     if (s_mic_ring == nullptr) {
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
         s_mic_ring = (free_now - kMicRingCap >= 10240)
@@ -980,14 +985,26 @@ void HermesApp::StartSession() {
         s_note_until_us = 0;
     }
     s_running.store(true);
-    if (xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr) != pdPASS ||
-        xTaskCreate(HermesSpkTask, "hermes_spk", 3072, nullptr, 1, nullptr) != pdPASS) {
-        ESP_LOGE(TAG, "task create failed");
+    BaseType_t net_ok = xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr);
+    BaseType_t spk_ok = pdPASS;
+    if (net_ok == pdPASS) {
+        spk_ok = xTaskCreate(HermesSpkTask, "hermes_spk", 3072, nullptr, 1, nullptr);
+    }
+    if (net_ok != pdPASS || spk_ok != pdPASS) {
+        ESP_LOGE(TAG, "task create failed (net=%d spk=%d)", (int)net_ok, (int)spk_ok);
         AudioService::SetInputTap(nullptr);
         s_stop.store(true);
-        s_running.store(false);
+        if (net_ok != pdPASS) {
+            s_running.store(false);   // 没有网络任务来收尾,只能自己清
+        }
+        // 网络任务在、扬声器任务没建起来:s_running 留给网络任务退出时清——
+        // 它退出会释放全局环,提前清掉的话新一轮会话可能和它抢环
         SetNote("任务创建失败", 5);
     }
+}
+
+bool HermesApp::SessionRunning() {
+    return s_running.load();
 }
 
 void HermesApp::StopSession() {
@@ -998,19 +1015,11 @@ void HermesApp::StopSession() {
     s_spk_active.store(false);
     s_state.store(H_OFF);
 
-    // 退出收尾:等任务退净(环释放后堆才干净)→ 预热解码器 + 重建小智
-    // 协议(趁堆干净,MQTT/TLS 抢占前;radio 时代验证过的顺序)。
-    // Destroy 不等待(LVGL 锁内等待会饿死 taskLVGL),用定时器轮询。
-    if (restore_timer_ != nullptr) return;
-    restore_timer_ = lv_timer_create([](lv_timer_t* t) {
-        HermesApp& app = HermesApp::Get();
-        if (s_running.load()) return;   // 任务收尾中(net 任务最多 Connect 超时 10s)
-        lv_timer_delete(t);
-        app.restore_timer_ = nullptr;
-        Application::GetInstance().GetAudioService().PrecreateDecoder();
-        Application::GetInstance().ReinitProtocolForRadio();
-        ESP_LOGI(TAG, "protocol restored for xiaozhi");
-    }, 800, nullptr);
+    // 退出收尾:预热解码器 + 重建小智协议交给 Application 的 1Hz 恢复服务
+    // (RequestProtocolRestore):它等本 APP 的任务退净、环释放后再动手。
+    // Destroy 不等待(LVGL 锁内等待会饿死 taskLVGL);也不在本 APP 挂
+    // LVGL 定时器——Destroy 会清本 APP 的定时器,想法就是这么把恢复弄丢的。
+    Application::GetInstance().RequestProtocolRestore();
 }
 
 // ── 对讲控制 ──

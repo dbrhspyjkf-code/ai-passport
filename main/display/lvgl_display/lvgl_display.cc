@@ -29,6 +29,7 @@
 #include "lvgl_display.h"
 #include "lvgl_theme.h"
 #include "settings.h"
+#include "system_info.h"
 
 #define TAG "Display"
 
@@ -323,9 +324,14 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
                 PollerConfig(WEATHER_API_URL, 10, HOME_AGENDA_BASE_URL, 5,
                              HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
                 Poller::Get().Start();
+                SystemInfo::PrintMemoryMap("home created");
             }
             home_screen_->Show();
-            home_screen_->RefreshClock();
+            // 前台是 APP 时主页被整屏盖住:不刷时钟/电量(每秒几个 label 的
+            // 文本重设白折腾堆),回主页后的下一个 tick 自然补上
+            if (home_screen_->current_app_index() < 0) {
+                home_screen_->RefreshClock();
+            }
         }
         if (tm_now != nullptr && tm_now->tm_year >= 2025 - 1900) {
             last_displayed_clock_min_ = tm_now->tm_hour * 60 + tm_now->tm_min;
@@ -368,7 +374,7 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
             battery_icon_ = icon;
             lv_label_set_text(battery_label_, battery_icon_);
         }
-        if (home_screen_ != nullptr) {
+        if (home_screen_ != nullptr && home_screen_->current_app_index() < 0) {
             home_screen_->RefreshBattery(battery_level, charging);
         }
 

@@ -17,6 +17,9 @@ public:
     void Pause();   // 播放器等内存大户使用期间挂起轮询
     void Resume();
     void Stop();    // 删除任务(真释放栈;Start 重建)
+    // 轮询任务是否还在(含启动等待期)。Stop 只是下逐客令:任务要到下一个
+    // 检查点才自删,等栈真正还回堆里要用它(对话入口让内存时等它退净)。
+    bool TaskAlive() const { return task_alive_.load(); }
 
     // 请求立即执行一轮(提前唤醒)。
     void RequestRefresh();
@@ -32,6 +35,7 @@ private:
     std::atomic<bool> refresh_now_{false};
     std::atomic<uint32_t> beat_ms_{0};   // 最近一次轮询进展的时间戳(看门狗心跳)
     std::atomic<uint32_t> generation_{0};   // Stop 时 +1:老任务据此严格退出,避免 Stop 后快速 Start 导致双任务永生
+    std::atomic<bool> task_alive_{false};   // Loop 入口置位、自删前清位
 };
 
 // 一次性写入各数据源的配置(在 Poller::Start 之前调用)。

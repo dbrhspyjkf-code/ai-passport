@@ -7,7 +7,8 @@
 //     分段定长 POST 到 Pi 中转(每段 5s),Pi 拼接后转投 ECS
 //   - 播放: OK 在语音条目上=经 Pi 中转流式播放(仅 audio/wav)
 //   - 删除: DOWN 长按在条目上=DELETE /v1/notes/<id>
-//   - 会话期拆小智协议(ResetProtocol),退出重建(hermes 同款)
+//   - 会话期拆小智协议(ResetProtocol),退出后 RequestProtocolRestore,由
+//     Application 主任务等本 APP 任务退净后重建(hermes 同款)
 
 #include "lvgl.h"
 
@@ -29,6 +30,11 @@ public:
     void Destroy();
     // 0=UP 1=DOWN(选择) 2=OK(播放/停止) 5=DOWN长按(删除) 6=双击OK(录音)
     void HandleKey(int key);
+    // 会话任务(拉取/录音/播放/删除)是否还有活着的。Application 的协议恢复
+    // 靠它判断"退净了没"
+    static bool TasksAlive();
+    // 会话结束还回录音环(8K)。调用前提:APP 不在前台且 TasksAlive()==false
+    static void ReleaseSessionMemory();
 
 private:
     IdeaApp() = default;
@@ -50,7 +56,6 @@ private:
     lv_obj_t* view_scroll_ = nullptr;    // 查看区滚动容器
     lv_obj_t* view_label_ = nullptr;     // 查看区全文标签
     lv_timer_t* ui_timer_ = nullptr;
-    lv_timer_t* restore_timer_ = nullptr;
 
     int sel_ = 0;                        // 当前选中条目
     int top_ = 0;                        // 窗口首条

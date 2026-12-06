@@ -35,6 +35,7 @@
 #include "games_app.h"
 #include "answer_app.h"
 #include "player_app.h"
+#include "system_info.h"
 
 // ---------------- 个人信息配置 ----------------
 #define HOME_NAME "阿皮"
@@ -399,6 +400,9 @@ void HomeScreen::SwitchApp(int idx) {
             lvgl_port_unlock();
         }
     }
+    char stage[24];
+    snprintf(stage, sizeof(stage), "app%d pre", idx);
+    SystemInfo::PrintMemoryMap(stage);   // 旧 APP 已销毁、新 APP 未创建
     current_app_ = idx;
     lv_obj_t* parent = lv_screen_active();
     // 懒创建 + 进入
@@ -445,6 +449,8 @@ void HomeScreen::SwitchApp(int idx) {
         RadioApp::Get().Create(parent);
         RadioApp::Get().Enter();
     }
+    snprintf(stage, sizeof(stage), "app%d in", idx);
+    SystemInfo::PrintMemoryMap(stage);   // 新 APP 已进入:两者之差=这个 APP 的占用
 }
 
 bool HomeScreen::ExitCurrentApp() {
@@ -474,6 +480,9 @@ bool HomeScreen::ExitCurrentApp() {
     }
     last_exited_app_ = idx;
     current_app_ = -1;
+    char stage[24];
+    snprintf(stage, sizeof(stage), "app%d out", idx);
+    SystemInfo::PrintMemoryMap(stage);   // 与 "app%d pre" 对照看退出残留
     return true;
 }
 
@@ -552,33 +561,41 @@ void HomeScreen::Hide() {
     visible_ = false;
 }
 
+// 文本没变就不重设:lv_label_set_text 每次都 strdup+free 再 invalidate。
+// 主页每秒刷 6 个 label,是堆上永不停歇的小块折腾(碎片化的帮凶)
+static void SetLabelIfChanged(lv_obj_t* label, const char* text) {
+    if (strcmp(lv_label_get_text(label), text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
+
 void HomeScreen::RefreshClock() {
     if (root_ == nullptr) return;
     time_t now = time(NULL);
     struct tm tm_now;
     localtime_r(&now, &tm_now);
     if (tm_now.tm_year < 2025 - 1900) {
-        lv_label_set_text(clock_label_, "--:--");
-        lv_label_set_text(date_label_, "");
-        lv_label_set_text(lunar_label_, "");
+        SetLabelIfChanged(clock_label_, "--:--");
+        SetLabelIfChanged(date_label_, "");
+        SetLabelIfChanged(lunar_label_, "");
         return;
     }
     char buf[48];
     snprintf(buf, sizeof(buf), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
-    lv_label_set_text(clock_label_, buf);
+    SetLabelIfChanged(clock_label_, buf);
 
     static const char* weekdays[] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
     snprintf(buf, sizeof(buf), "%d月%d日 %s", tm_now.tm_mon + 1, tm_now.tm_mday,
              weekdays[tm_now.tm_wday]);
-    lv_label_set_text(date_label_, buf);
+    SetLabelIfChanged(date_label_, buf);
 
     // 农历(表驱动 1900-2099)
     char lunar[24];
     if (SolarToLunarCn(tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
                        lunar, sizeof(lunar))) {
-        lv_label_set_text(lunar_label_, lunar);
+        SetLabelIfChanged(lunar_label_, lunar);
     } else {
-        lv_label_set_text(lunar_label_, "");
+        SetLabelIfChanged(lunar_label_, "");
     }
 
     // 天气单行:温度 天气 湿度(无数据时提示)
@@ -586,16 +603,16 @@ void HomeScreen::RefreshClock() {
     if (w.valid) {
         snprintf(buf, sizeof(buf), "%d° %s %d%%", w.temperature_c,
                  w.condition_cn, w.humidity_pct);
-        lv_label_set_text(weather_line1_, buf);
+        SetLabelIfChanged(weather_line1_, buf);
     } else {
-        lv_label_set_text(weather_line1_, "天气获取中…");
+        SetLabelIfChanged(weather_line1_, "天气获取中…");
     }
 
     // 新股申购(无数据隐藏)
     {
         const char* ipo = IpoService::Get().Text();
         if (ipo != nullptr && ipo[0] != '\0') {
-            lv_label_set_text(ipo_label_, ipo);
+            SetLabelIfChanged(ipo_label_, ipo);
             lv_obj_clear_flag(ipo_label_, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(ipo_label_, LV_OBJ_FLAG_HIDDEN);
@@ -604,7 +621,7 @@ void HomeScreen::RefreshClock() {
 
     // 最近的提醒/行程
     std::string agenda = AgendaService::Get().Text();
-    lv_label_set_text(agenda_label_, agenda.c_str());
+    SetLabelIfChanged(agenda_label_, agenda.c_str());
 }
 
 void HomeScreen::RefreshBattery(int level, bool charging) {

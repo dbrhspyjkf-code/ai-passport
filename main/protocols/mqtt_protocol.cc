@@ -2,6 +2,7 @@
 #include "application.h"
 #include "board.h"
 #include "settings.h"
+#include "system_info.h"
 
 #include <esp_log.h>
 #include <arpa/inet.h>
@@ -105,10 +106,38 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     });
 
     mqtt_->OnConnected([this]() {
+        error_count_ = 0;
         if (on_connected_ != nullptr) {
             on_connected_();
         }
         esp_timer_stop(reconnect_timer_);
+    });
+
+    mqtt_->OnError([this](const std::string& error) {
+        // esp-mqtt 自带重连循环:连不上就每 ~15s 无限重试。碎片化堆上握手
+        // 永远拿不到证书链那块 ~4.8K 连续内存,重试只是白耗电,还把 WiFi
+        // 从省电里摇醒(2026-12-06 日志:连试半个多小时,既不恢复也不重启)。
+        // 连续 5 次就停手,连接留给下次对话入口(ConnectProtocolForChat)。
+        if (++error_count_ < MQTT_MAX_CONSECUTIVE_ERRORS) {
+            return;
+        }
+        error_count_ = 0;
+        auto alive = alive_;   // Capture alive flag
+        Application::GetInstance().Schedule([this, alive]() {
+            if (!*alive) {
+                return;
+            }
+            ESP_LOGE(TAG, "MQTT failed %d times in a row, stop reconnecting until next use",
+                     MQTT_MAX_CONSECUTIVE_ERRORS);
+            // 在 MQTT 事件回调里不能直接停客户端(会等自己退出而死锁),
+            // 所以投递到主任务来停
+            esp_timer_stop(reconnect_timer_);
+            mqtt_.reset();   // 停掉内部重连风暴,顺带释放任务栈/TLS 内存
+            if (IsAudioChannelOpened()) {
+                CloseAudioChannel(false);
+            }
+            SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+        });
     });
 
     mqtt_->OnMessage([this](const std::string& topic, const std::string& payload) {
@@ -165,6 +194,7 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             ESP_LOGW(TAG, "Failed to resolve MQTT host %s", broker_address.c_str());
         }
     }
+    SystemInfo::PrintMemoryMap("mqtt pre-connect");
     if (auto connected = mqtt_->Connect(broker_address, broker_port, client_id, username, password);
         !connected) {
         ESP_LOGE(TAG, "Failed to connect to endpoint: %s", connected.error().ToString().c_str());
@@ -174,11 +204,13 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     }
 
     ESP_LOGI(TAG, "Connected to endpoint");
+    SystemInfo::PrintMemoryMap("mqtt connected");
     return true;
 }
 
 bool MqttProtocol::SendText(const std::string& text) {
-    if (publish_topic_.empty()) {
+    // mqtt_ 可能为空:重连失败停手后由主任务释放,下次对话入口再建
+    if (mqtt_ == nullptr || publish_topic_.empty()) {
         return false;
     }
     if (!mqtt_->Publish(publish_topic_, text)) {

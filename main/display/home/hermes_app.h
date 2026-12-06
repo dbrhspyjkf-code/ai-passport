@@ -6,7 +6,8 @@
 //   - 麦克风上行 = AudioService::SetInputTap 观察钩子(唤醒词照常运行)
 //   - 配对码屏 + 通知/错误文本;无文字输入(无键盘)
 //   - 会话期"单住户模式":ResetProtocol 拆 MQTT/TLS + ReleaseRadioMemory
-//     + poller Stop(参考收音机 MP3 时代),退出后延时恢复
+//     + poller Stop(参考收音机 MP3 时代);退出后 RequestProtocolRestore,
+//     由 Application 主任务等本 APP 任务退净后恢复(不在 APP 里挂定时器)
 // 复用 ml307 WebSocket(与 xiaozhi 协议同栈,connect_id=2 多实例共存)。
 
 #include "lvgl.h"
@@ -24,6 +25,8 @@ public:
     void HandleKey(int key);
     // 闲置黑屏断连后任意按键唤醒:亮屏+重开会话(主任务调用)
     void Wake();
+    // 会话任务是否还在(含收尾)。Application 的协议恢复靠它判断"退净了没"
+    static bool SessionRunning();
 
 private:
     HermesApp() = default;
@@ -39,7 +42,6 @@ private:
     // 可用(描边状态色+说话抖动),禁 set_size——本机改尺寸不渲染。
     lv_obj_t* avatar_ = nullptr;
     lv_timer_t* ui_timer_ = nullptr;    // 150ms:刷文本 + 头像动画
-    lv_timer_t* restore_timer_ = nullptr;  // 退出收尾:等任务退净→重建协议/poller
     lv_timer_t* enter_timer_ = nullptr;    // 重入:等旧会话退净→StartSession
 
     void StartSession();

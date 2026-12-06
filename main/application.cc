@@ -5,6 +5,8 @@
 #include "board.h"
 #include "display/home/home_screen.h"
 #include "display/home/hermes_app.h"
+#include "display/home/idea_app.h"
+#include "display/home/poller.h"
 #include "display.h"
 #include "esp_heap_caps.h"
 #include "mcp_server.h"
@@ -72,6 +74,7 @@ void Application::Initialize() {
 
     // Setup the audio service
     auto codec = board.GetAudioCodec();
+    SystemInfo::PrintMemoryMap("board+display");   // 音频大块进来之前的基线
     audio_service_.Initialize(codec);
     audio_service_.Start();
     ESP_LOGI(TAG, "After board/audio init");
@@ -283,14 +286,15 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            // 1Hz 后台服务:分时共存的协议恢复(等语音 APP 的任务退净)、内存探针
+            ServiceProtocolRestore();
+            ServiceMemoryProbes();
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
                 SystemInfo::PrintHeapStats();
-                // SystemInfo::PrintTaskList();   // 栈水位测量(需要时临时打开)
-                // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
             }
             // 软木塞自愈:持有失败后每分钟重试一次(MQTT 健康时)
             if (clock_ticks_ % 60 == 0) {
@@ -320,6 +324,15 @@ void Application::HandleNetworkConnectedEvent() {
                 vTaskDelete(NULL);
             },
             "activation", 4096 * 2, this, 2, &activation_task_handle_);
+    } else if (state == kDeviceStateIdle && protocol_ != nullptr && !protocol_->IsConnected()) {
+        // WiFi 恢复:把停手的小智协议重新连上。重连连续失败后 MqttProtocol
+        // 会停掉 esp-mqtt 的内部重连(见其 OnError),之后不会自己再试——
+        // 掉线期间用户没按过对话的话,就在这里补一次
+        Schedule([this]() {
+            if (protocol_ != nullptr && !protocol_->IsConnected()) {
+                protocol_->Start();
+            }
+        });
     }
 
     // Update the status bar immediately to show the network state
@@ -381,8 +394,8 @@ void Application::HandleActivationDoneEvent() {
 
 void Application::ActivationTask() {
     // 分时共存固件:恢复 OTA/激活/协议(9f22d6b 原样)。
-    // 与 Hermes 分时:进 Hermes APP 时 ResetProtocol 拆 MQTT/TLS,
-    // 退出后 PrecreateDecoder+ReinitProtocolForRadio 重建(hermes_app)。
+    // 与 Hermes/想法分时:进语音 APP 时 ResetProtocol 拆 MQTT/TLS,退出后
+    // RequestProtocolRestore → 主任务 1Hz 的 ServiceProtocolRestore 重建。
     ota_ = std::make_unique<Ota>();
 
     CheckAssetsVersion();
@@ -820,20 +833,19 @@ void Application::HandleToggleChatEvent() {
         return;
     }
 
-    if (!protocol_) {
-        ESP_LOGE(TAG, "Protocol not initialized");
-        return;
-    }
-
     if (state == kDeviceStateIdle) {
         ListeningMode mode = GetDefaultListeningMode();
-        if (!protocol_->IsAudioChannelOpened()) {
+        // 协议为空(语音 APP 的分时会话拆掉后没恢复)也照常进连接流程:
+        // ConnectProtocolForChat 负责懒重建,不让"Protocol not initialized"漏给用户
+        if (protocol_ == nullptr || !protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this, mode]() { ContinueOpenAudioChannel(mode); });
             return;
         }
         SetListeningMode(mode);
+    } else if (!protocol_) {
+        ESP_LOGE(TAG, "Protocol not initialized");
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
@@ -850,6 +862,13 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     // Switch to performance mode before connecting to reduce latency
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+
+    // 先保证 MQTT 在线:协议可能在语音 APP 的分时会话里被拆掉,或掉线后
+    // 重连一直失败被停了手(见 MqttProtocol 的 OnError)。失败即回空闲。
+    if (!ConnectProtocolForChat()) {
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
 
     if (!protocol_->IsAudioChannelOpened()) {
         if (!protocol_->OpenAudioChannel()) {
@@ -880,13 +899,9 @@ void Application::HandleStartListeningEvent() {
         return;
     }
 
-    if (!protocol_) {
-        ESP_LOGE(TAG, "Protocol not initialized");
-        return;
-    }
-
     if (state == kDeviceStateIdle) {
-        if (!protocol_->IsAudioChannelOpened()) {
+        // 同 HandleToggleChatEvent:协议为空也走连接流程,由 ConnectProtocolForChat 懒重建
+        if (protocol_ == nullptr || !protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
@@ -1022,6 +1037,13 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    // 对话结束 3s 后打一次任务栈水位:Opus 编码路径只有真对话过才跑得到,
+    // opus_codec 的栈该给多大要以它为准
+    if (new_state == kDeviceStateIdle &&
+        (prev_state_ == kDeviceStateListening || prev_state_ == kDeviceStateSpeaking)) {
+        task_probe_at_us_ = esp_timer_get_time() + 3000000;
+    }
+    prev_state_ = new_state;
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
@@ -1433,25 +1455,114 @@ void Application::UpdateTlsCork() {
     }
 }
 
-void Application::ReinitProtocolForRadio() {
-    Schedule([this]() {
-        if (protocol_ == nullptr) {
-            InitializeProtocol();
-            ESP_LOGI(TAG, "protocol re-initialized after radio mode");
-        }
-    });
-}
+// ── 分时共存:小智协议 ↔ Hermes/想法 ──────────────────────────────────
+// TLS 握手要一块 ≥4770B 的连续内存放服务器证书链(2026-12-06 日志实锤:
+// alloc(4770) failed)。最大连续块低于这个量级时重试多少次都握不上手,
+// 以此区分"内存碎了"和"网络不通"。
+static constexpr uint32_t kMqttHandshakeBlock = 6144;
 
 void Application::ResetProtocol() {
-    Schedule([this]() {
-        if (GetDeviceState() == kDeviceStateNotifying) {
-            StopNotification();
+    protocol_release_pending_.store(true);
+    Schedule([this]() { ResetProtocolNow(); });
+}
+
+void Application::ResetProtocolNow() {
+    if (GetDeviceState() == kDeviceStateNotifying) {
+        StopNotification();
+    }
+    // Close audio channel if opened
+    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->CloseAudioChannel();
+    }
+    // Reset protocol
+    protocol_.reset();
+    protocol_release_pending_.store(false);
+}
+
+void Application::RequestProtocolRestore() {
+    protocol_restore_pending_.store(true);
+}
+
+void Application::ServiceProtocolRestore() {
+    if (!protocol_restore_pending_.load()) return;
+    // 用户又进了语音 APP:新一轮分时会话自己管协议,旧请求作废
+    if (HermesApp::Get().Active() || IdeaApp::Get().Active()) {
+        protocol_restore_pending_.store(false);
+        return;
+    }
+    // 等会话的任务退净:它们还占着栈/环,录音收尾也还会碰 codec 输入
+    if (HermesApp::Get().SessionRunning() || IdeaApp::Get().TasksAlive()) return;
+    protocol_restore_pending_.store(false);
+    IdeaApp::Get().ReleaseSessionMemory();   // 8K 录音环:会话结束即还
+    // 趁协议还没重建(堆相对干净)先拿解码器这块大的。连不上不在这里重试:
+    // 每次重连都是主任务同步等待,网络不通时会卡住按键——交给对话入口
+    // ConnectProtocolForChat 按需处理。
+    audio_service_.PrecreateDecoder();
+    if (protocol_ == nullptr) {
+        if (protocol_release_pending_.load()) {
+            // 拆除请求还没执行(同为主任务,理论上不会):留到下一秒
+            protocol_restore_pending_.store(true);
+            return;
         }
-        // Close audio channel if opened
-        if (protocol_ && protocol_->IsAudioChannelOpened()) {
-            protocol_->CloseAudioChannel();
+        InitializeProtocol();
+    }
+}
+
+void Application::MakeRoomForHandshake() {
+    ESP_LOGW(TAG, "Heap too fragmented for MQTT handshake, making room first");
+    Poller::Get().Stop();   // 5K 任务栈=一块现成的连续空间
+    for (int i = 0; i < 10 && Poller::Get().TaskAlive(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(200));   // 空闲等待中 ≤1s 退净;卡在 HTTP 里最多等 2s
+    }
+    Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
+    SystemInfo::PrintMemoryMap("room made");
+}
+
+// 对话入口的连接保障(主任务):返回 true = MQTT 已连上,可以开音频通道。
+bool Application::ConnectProtocolForChat() {
+    bool fragmented =
+        heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) < kMqttHandshakeBlock;
+    if (protocol_ == nullptr) {
+        // 分时共存拆掉后没恢复:懒重建。以前这里直接打印 "Protocol not
+        // initialized" 然后返回,用户看到的就是"小智打不开"
+        if (protocol_release_pending_.load()) {
+            ResetProtocolNow();   // 拆除请求还没执行:同为主任务,直接执行
         }
-        // Reset protocol
-        protocol_.reset();
-    });
+        protocol_restore_pending_.store(false);
+        // 语音 APP 的会话会拆掉解码器(ReleaseRadioMemory):趁连协议之前
+        // 先补回来,别等首包 TTS 才在碎片堆上现建
+        audio_service_.PrecreateDecoder();
+        ESP_LOGW(TAG, "Protocol not initialized, initializing on demand");
+        if (fragmented) MakeRoomForHandshake();
+        InitializeProtocol();
+        SystemInfo::PrintMemoryMap("protocol on demand");
+    } else if (!protocol_->IsConnected()) {
+        if (fragmented) MakeRoomForHandshake();
+        protocol_->Start();   // 连接失败时内部已 SetError 报警
+    }
+    if (protocol_->IsConnected()) return true;
+    if (!fragmented) return false;   // 内存够:是网络/服务端的问题,照旧报错
+    // 让过内存仍握不上手:碎片化堆上重启是唯一可靠的恢复。用户正按键等着
+    // 对话,开机 4~5s;只在用户主动发起对话时触发,不会自己循环重启。
+    ESP_LOGE(TAG, "MQTT handshake keeps failing on a fragmented heap, rebooting to recover");
+    Alert(Lang::Strings::ERROR, "内存不足，自动重启", "warning");
+    vTaskDelay(pdMS_TO_TICKS(2000));   // 让提示先显示出来
+    Reboot();
+    return false;
+}
+
+void Application::ServiceMemoryProbes() {
+    int64_t now = esp_timer_get_time();
+    if (!boot_probe_done_ && now > 12000000) {
+        // 开机 12s:开机音已播完(解码路径跑过),各常驻任务都上过场
+        boot_probe_done_ = true;
+        SystemInfo::PrintMemoryMapTable();   // 开机头几秒串口多半还没接上:整表补打
+        SystemInfo::PrintMemoryMap("boot+12s");
+        SystemInfo::PrintTaskList("boot+12s");
+    }
+    if (task_probe_at_us_ != 0 && now >= task_probe_at_us_) {
+        task_probe_at_us_ = 0;
+        SystemInfo::PrintMemoryMap("after-chat");
+        SystemInfo::PrintTaskList("after-chat");
+    }
 }

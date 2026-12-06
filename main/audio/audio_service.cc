@@ -3,6 +3,7 @@
 #include <cstring>
 #include "board.h"
 #include "display.h"
+#include "system_info.h"
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
     (esp_ae_rate_cvt_cfg_t) {                                                                \
@@ -63,6 +64,7 @@ void AudioService::Initialize(AudioCodec* codec) {
         decoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
         decoder_frame_size_ = decoder_sample_rate_ / 1000 * OPUS_FRAME_DURATION_MS;
     }
+    SystemInfo::PrintMemoryMap("opus decoder");
     esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
     ret = esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t), &opus_encoder_);
     if (opus_encoder_ == nullptr) {
@@ -73,6 +75,7 @@ void AudioService::Initialize(AudioCodec* codec) {
         esp_opus_enc_get_frame_size(opus_encoder_, &encoder_frame_size_, &encoder_outbuf_size_);
         encoder_frame_size_ = encoder_frame_size_ / sizeof(int16_t);
     }
+    SystemInfo::PrintMemoryMap("opus encoder");
 
     if (codec->input_sample_rate() != 16000) {
         esp_ae_rate_cvt_cfg_t input_resampler_cfg = RATE_CVT_CFG(
@@ -82,6 +85,7 @@ void AudioService::Initialize(AudioCodec* codec) {
             ESP_LOGE(TAG, "Failed to create input resampler, error code: %d", resampler_ret);
         }
     }
+    SystemInfo::PrintMemoryMap("audio states");
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
     audio_engine_ = std::make_unique<AfeAudioEngine>();
@@ -126,6 +130,7 @@ void AudioService::Start() {
 
     esp_timer_start_periodic(audio_power_timer_, 1000000);
 
+    SystemInfo::PrintMemoryMap("audio tasks pre");
 #if CONFIG_USE_AUDIO_PROCESSOR
     /* Start the audio input task */
     xTaskCreatePinnedToCore(
@@ -172,6 +177,7 @@ void AudioService::Start() {
             vTaskDelete(NULL);
         },
         "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+    SystemInfo::PrintMemoryMap("audio tasks");
 }
 
 void AudioService::ReleaseRadioMemory() {

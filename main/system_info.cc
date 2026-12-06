@@ -2,7 +2,10 @@
 
 #include <freertos/task.h>
 #include <esp_log.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <esp_flash.h>
+#include <cstdio>
 #include <esp_mac.h>
 #include <esp_system.h>
 #include <esp_partition.h>
@@ -141,10 +144,58 @@ exit:    //Common return path
     return ret;
 }
 
-void SystemInfo::PrintTaskList() {
+namespace {
+
+// 探针流水账。USB 串口在硬复位后要重新枚举,守护进程接上时开机头几秒
+// 的行已经丢了——所以每个探针除即时打印外再记一行,等串口连上后整表补打
+struct MemMapRow {
+    int64_t t_ms;
+    uint32_t free_bytes;
+    uint32_t largest;
+    uint32_t free_blocks;
+    uint32_t min_ever;
+    char stage[24];
+};
+MemMapRow g_memmap_rows[16];
+int g_memmap_count = 0;
+
+}  // namespace
+
+void SystemInfo::PrintTaskList(const char* label) {
     char buffer[2048];   // ~30 任务 × 48B/行,1000B 会溢出(vTaskList 无长度参数)
     vTaskList(buffer);
-    ESP_LOGI(TAG, "Task list: \n%s", buffer);
+    // 本平台 portSTACK_TYPE 是 uint8_t,Stack 列即"历史最小剩余栈"的字节数
+    ESP_LOGI(TAG, "Task list [%s] (Stack = min free bytes): \n%s", label, buffer);
+}
+
+void SystemInfo::PrintMemoryMap(const char* stage) {
+    multi_heap_info_t info;
+    heap_caps_get_info(&info, MALLOC_CAP_DEFAULT);
+    ESP_LOGI("memmap", "%-22s free=%6u largest=%5u freeblk=%3u min_ever=%u", stage,
+             (unsigned)info.total_free_bytes, (unsigned)info.largest_free_block,
+             (unsigned)info.free_blocks, (unsigned)info.minimum_free_bytes);
+    if (g_memmap_count < (int)(sizeof(g_memmap_rows) / sizeof(g_memmap_rows[0]))) {
+        MemMapRow& row = g_memmap_rows[g_memmap_count++];
+        row.t_ms = esp_timer_get_time() / 1000;
+        row.free_bytes = info.total_free_bytes;
+        row.largest = info.largest_free_block;
+        row.free_blocks = info.free_blocks;
+        row.min_ever = info.minimum_free_bytes;
+        snprintf(row.stage, sizeof(row.stage), "%s", stage);
+    }
+}
+
+void SystemInfo::PrintMemoryMapTable() {
+    // 相邻两行之差=上一阶段那块东西的占用
+    uint32_t prev_free = 0;
+    for (int i = 0; i < g_memmap_count; i++) {
+        const MemMapRow& row = g_memmap_rows[i];
+        int delta = prev_free ? (int)prev_free - (int)row.free_bytes : 0;
+        ESP_LOGI("memmap", "[%7lld ms] %-22s free=%6u (%+6d) largest=%5u freeblk=%3u min_ever=%u",
+                 (long long)row.t_ms, row.stage, (unsigned)row.free_bytes, delta,
+                 (unsigned)row.largest, (unsigned)row.free_blocks, (unsigned)row.min_ever);
+        prev_free = row.free_bytes;
+    }
 }
 
 void SystemInfo::PrintHeapStats() {

@@ -20,6 +20,8 @@
 
 #define MQTT_PING_INTERVAL_SECONDS 90
 #define MQTT_RECONNECT_INTERVAL_MS 60000
+// esp-mqtt 内部重连循环连续失败这么多次就停手(≈75s,见 StartMqttClient 的 OnError)
+#define MQTT_MAX_CONSECUTIVE_ERRORS 5
 
 #define MQTT_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 
@@ -54,6 +56,7 @@ private:
     uint32_t local_sequence_;
     uint32_t remote_sequence_;
     esp_timer_handle_t reconnect_timer_;
+    std::atomic<int> error_count_{0};   // 连续失败次数(连上清零)
 
     bool StartMqttClient(bool report_error=false);
     void ParseServerHello(const cJSON* root);

@@ -8,7 +8,9 @@
 //   - 播放: Pi 回放中转 GET → codec->OutputData(I2S 阻塞节流),仅
 //     audio/wav 可播
 //   - 删除: DELETE /v1/notes/<id>(设备直连 ECS)
-//   - 会话期 ResetProtocol 拆小智协议;退出 restore 定时器重建
+//   - 会话期 ResetProtocol 拆小智协议;退出后 RequestProtocolRestore,
+//     Application 主任务等本 APP 任务退净后重建(不在 APP 里挂定时器——
+//     Destroy 会清本 APP 的定时器,恢复跟着一起丢)
 //
 // 按键: UP/DOWN 选行;OK=语音行 播放/停止;双击 OK=录音开始/结束;
 //       长按 DOWN=删除选中;长按 OK=退出(全局惯例)
@@ -298,6 +300,17 @@ static size_t RingPop(uint8_t* dst, size_t len) {
 static void RingClear() {
     std::lock_guard<std::mutex> lk(s_ring_mu);
     s_head = s_tail = 0;
+}
+
+// 录音环(8K):会话需要时才分配,分不到返回 false 由调用方提示。
+// 留 10K 余量给录音任务栈(8K)和 HTTP 客户端。
+static bool EnsureRing() {
+    std::lock_guard<std::mutex> lk(s_ring_mu);
+    if (s_ring != nullptr) return true;
+    int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+    if (free_now - (int)kRingCap < 10240) return false;
+    s_ring = (uint8_t*)malloc(kRingCap);
+    return s_ring != nullptr;
 }
 
 // ── 录音+上传任务 ──
@@ -689,6 +702,15 @@ static void IdeaFetchTask(void* arg) {
         vTaskDelete(nullptr);   // 锁内删除=锁永久泄漏(48bb198 冻结实锤)
         return;
     }
+    // 等协议真拆完再动大块——ResetProtocol 是投递到主任务的,不是同步的;
+    // 进 APP 那一刻(StartSession)协议多半还占着 20 多 K。录音环这时候
+    // 还没分到的话也趁现在补上(通常几十 ms 就拆完,最多等 3s)。
+    for (int w = 0; w < 60 && !s_stop.load() &&
+                     !Application::GetInstance().ProtocolReleased();
+         ++w) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    EnsureRing();
     // 列表带完整文字内容:长文字想法会把小缓冲撑爆(JSON 截断→解析失败→
     // 列表全空)。堆上拿 8KB(只在拉取期间占用);拿不到直接报失败,
     // 不设静态回退(4KB 常驻 bss 会压开机低谷)
@@ -1282,10 +1304,9 @@ void IdeaApp::StartSession() {
     Application::GetInstance().ResetProtocol();
     Application::GetInstance().GetAudioService().ReleaseRadioMemory();
     AudioService::SetInputTap(&IdeaMicTap);
-    if (s_ring == nullptr) {
-        int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        s_ring = (free_now - kRingCap >= 10240) ? (uint8_t*)malloc(kRingCap) : nullptr;
-    }
+    // 环先试一次:这时协议多半还没拆完(ResetProtocol 是异步的),分不到
+    // 不要紧,fetch 任务会等协议拆完再补(见 IdeaFetchTask)
+    EnsureRing();
     RingClear();
     s_rec_stop.store(false);
     s_failed.store(false);
@@ -1298,11 +1319,13 @@ void IdeaApp::StartSession() {
 
 // 开录(调用方持有 LVGL 锁;须在空闲态、播放任务已退净时调用)
 void IdeaApp::StartRecording() {
-    if (s_ring == nullptr) {
-        StartSession();
-        if (s_ring == nullptr) return;
+    // 上一条录音任务还在收尾(上传/退净):不叠第二个
+    if (s_rec_alive.load()) return;
+    if (s_ring == nullptr && !EnsureRing()) {
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        snprintf(s_status, sizeof(s_status), "内存不足");
+        return;
     }
-    // 先置状态再建任务:录音任务(优先级 2)一建就可能 preempt
     RingClear();
     s_rec_stop.store(false);
     s_rec_sec.store(0);
@@ -1311,6 +1334,10 @@ void IdeaApp::StartRecording() {
         std::lock_guard<std::mutex> lk(s_ui_mu);
         s_status[0] = '\0';   // 清掉"停止播放…"之类的过渡提示
     }
+    // 存活标志先于建任务置位:录音任务优先级 2,从 RefreshUi(LVGL 任务,
+    // 优先级 1)建它时立刻就会抢占。任务若开场分配失败会自己把标志清掉
+    // 并复位状态;建完再置位就会留下"僵尸录音中"和常开的麦克风
+    s_rec_alive.store(true);
     TaskHandle_t rec_th = nullptr;
     if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
         ESP_LOGW(TAG, "rec create fail (largest=%u), retry 300ms",
@@ -1318,11 +1345,14 @@ void IdeaApp::StartRecording() {
         vTaskDelay(pdMS_TO_TICKS(300));
         if (xTaskCreate(IdeaRecTask, "idea_rec", 8192, nullptr, 2, &rec_th) != pdPASS) {
             ESP_LOGE(TAG, "rec create fail x2");
+            s_rec_alive.store(false);
+            std::lock_guard<std::mutex> lk(s_ui_mu);
+            snprintf(s_status, sizeof(s_status), "内存不足");
             return;
         }
     }
     (void)rec_th;
-    s_rec_alive.store(true);
+    if (!s_rec_alive.load()) return;   // 任务开场就分配失败退出了,状态它已复位
     s_state.store(1);
     g_idea_recording.store(true);
     Application::GetInstance().GetAudioService().ForceInputActive(true);
@@ -1343,16 +1373,27 @@ void IdeaApp::StopSession() {
     s_stop.store(true);
     s_rec_stop.store(true);
     s_state.store(0);
-    if (restore_timer_ != nullptr) return;
-    restore_timer_ = lv_timer_create([](lv_timer_t* t) {
-        IdeaApp& app = IdeaApp::Get();
-        if (s_rec_alive.load() || s_play_alive.load() || s_del_alive.load()) return;
-        lv_timer_delete(t);
-        app.restore_timer_ = nullptr;
-        Application::GetInstance().GetAudioService().PrecreateDecoder();
-        Application::GetInstance().ReinitProtocolForRadio();
-        ESP_LOGI(TAG, "protocol restored");
-    }, 800, nullptr);
+    // 预热解码器 + 重建小智协议交给 Application 的 1Hz 恢复服务:它等本 APP
+    // 的任务退净、录音环归还后再动手。以前挂在这里的是本 APP 的 LVGL 定时器,
+    // 而 Destroy 的下一行就把它删了——协议从此永不重建,小智打不开
+    Application::GetInstance().RequestProtocolRestore();
+}
+
+bool IdeaApp::TasksAlive() {
+    return s_rec_alive.load() || s_play_alive.load() || s_del_alive.load() ||
+           s_fetching.load();
+}
+
+void IdeaApp::ReleaseSessionMemory() {
+    // 录音环以前分到后就一直留着,是 8K 的"退出残留";会话结束还给堆,
+    // 下次进想法时等协议拆完再分(那时堆最宽裕)
+    std::lock_guard<std::mutex> lk(s_ring_mu);
+    if (s_ring != nullptr) {
+        free(s_ring);
+        s_ring = nullptr;
+        s_head = s_tail = 0;
+        ESP_LOGI(TAG, "rec ring released");
+    }
 }
 
 void IdeaApp::Enter() {
@@ -1388,7 +1429,6 @@ void IdeaApp::Destroy() {
     StopSession();
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         if (ui_timer_ != nullptr) { lv_timer_delete(ui_timer_); ui_timer_ = nullptr; }
-        if (restore_timer_ != nullptr) { lv_timer_delete(restore_timer_); restore_timer_ = nullptr; }
         if (root_ != nullptr) {
             lv_obj_delete(root_);
             root_ = nullptr;

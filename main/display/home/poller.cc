@@ -24,6 +24,7 @@
 #include "health_service.h"
 #include "lottery_service.h"
 #include "weather_service.h"
+#include "system_info.h"
 
 static const char* TAG = "poller";
 
@@ -99,6 +100,7 @@ void Poller::WatchdogLoop() {
 }
 
 void Poller::Loop() {
+    task_alive_.store(true);
     const uint32_t my_gen = generation_.load();   // Stop 后若被快速 Start,老任务凭此严格退出
     auto now_min = []() { return (uint32_t)(esp_timer_get_time() / 1000000ULL / 60); };
     uint32_t last_weather = 0, last_opi = 0, last_round = 0;
@@ -210,6 +212,9 @@ void Poller::Loop() {
             Beat();
             LotteryService::Get().Poll();
         }
+        if (first_round) {
+            SystemInfo::PrintMemoryMap("poller round1");   // 首轮 HTTP+cJSON 之后的稳态
+        }
         first_round = false;
         last_weather = last_weather;  // no-op,保持变量活跃
 
@@ -227,7 +232,8 @@ void Poller::Loop() {
         }
         (void)last_round;
     }
-    vTaskDelete(NULL);   // Stop 后自删(释放 12KB 栈)
+    task_alive_.store(false);
+    vTaskDelete(NULL);   // Stop 后自删(释放栈)
 }
 
 void Poller::Start() {

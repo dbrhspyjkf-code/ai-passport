@@ -6,6 +6,7 @@
 #include <freertos/task.h>
 #include <esp_timer.h>
 
+#include <atomic>
 #include <string>
 #include <mutex>
 #include <deque>
@@ -127,6 +128,16 @@ public:
      * This includes closing audio channel, resetting protocol and ota objects
      */
     void ResetProtocol();
+    // 分时共存(Hermes/想法 ↔ 小智):进语音 APP 时 ResetProtocol 拆掉 MQTT/TLS,
+    // 退出时 RequestProtocolRestore。恢复由主任务 1Hz tick 驱动
+    // (ServiceProtocolRestore):等语音 APP 的任务全部退净,再预热解码器 + 重建协议。
+    // 不用 APP 自己的 LVGL 定时器——想法曾在 Destroy 里把刚建的恢复定时器删掉,
+    // 协议永不重建(2026-12-06 实锤:"退出想法后小智打不开")。恢复连不上也不致命:
+    // 对话入口 ConnectProtocolForChat 会按需重建。
+    void RequestProtocolRestore();
+    // ResetProtocol 的拆除是否已执行完。APP 分配大块(环/任务栈)前等它:
+    // 协议没拆完就分配=凭空少 20 多 K(2026-12-06 日志:进想法那一刻 free 仅 25K)
+    bool ProtocolReleased() const { return !protocol_release_pending_.load(); }
 
     /**
      * TLS 重连软木塞:MQTT 健康时持有 11K 连续块(碎片化免疫的
@@ -140,13 +151,6 @@ public:
     // 退出后 UpdateTlsCork 的每分钟重试自动重新持有。
     void ReleaseTlsCork();
 
-    /**
-     * Recreate protocol after ResetProtocol (thread-safe, deferred to main task).
-     * Connection is NOT re-established eagerly; it connects on demand (e.g. chat).
-     * Used by memory-hungry apps (radio) that tear MQTT/TLS down while running.
-     */
-    void ReinitProtocolForRadio();
-
 private:
     Application();
     ~Application();
@@ -154,6 +158,9 @@ private:
     std::mutex mutex_;
     std::deque<std::function<void()>> main_tasks_;
     std::unique_ptr<Protocol> protocol_;
+    // 分时共存的协议状态(见 ResetProtocol / RequestProtocolRestore 注释)
+    std::atomic<bool> protocol_release_pending_{false};   // 已请求拆除、尚未执行完
+    std::atomic<bool> protocol_restore_pending_{false};   // 语音 APP 退出后待恢复
     uint8_t* tls_cork_ = nullptr;   // TLS 重连软木塞(见 UpdateTlsCork)
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
@@ -177,6 +184,9 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
+    DeviceState prev_state_ = kDeviceStateUnknown;   // 上一次状态(对话结束探针用)
+    bool boot_probe_done_ = false;                   // 内存探针:开机快照只打一次
+    int64_t task_probe_at_us_ = 0;                   // >0=到点打对话后的任务栈水位
 
 
     // Event handlers
@@ -199,6 +209,13 @@ private:
 
     // Activation task (runs in background)
     void ActivationTask();
+
+    // 分时共存的协议生命周期(均为主任务上下文,除 ResetProtocol 可跨任务调用)
+    void ResetProtocolNow();            // 真正拆协议:ResetProtocol 投递过来的那半截
+    void ServiceProtocolRestore();      // 1Hz:语音 APP 退出后等任务退净再恢复
+    void MakeRoomForHandshake();        // 堆碎到握不了手:先让出 poller 栈/字形缓存
+    bool ConnectProtocolForChat();      // 对话入口:懒重建/按需重连;碎堆下仍失败则重启
+    void ServiceMemoryProbes();         // 1Hz:开机/对话后的内存快照
 
     // Helper methods
     void CheckAssetsVersion();
