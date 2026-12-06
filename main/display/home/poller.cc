@@ -108,7 +108,7 @@ void Poller::Loop() {
     task_alive_.store(true);
     const uint32_t my_gen = generation_.load();   // Stop 后若被快速 Start,老任务凭此严格退出
     auto now_min = []() { return (uint32_t)(esp_timer_get_time() / 1000000ULL / 60); };
-    uint32_t last_weather = 0, last_round = 0;
+    uint32_t last_weather = 0, last_ipo = 0, last_round = 0;
     bool first_round = true;
 
     // 等 Wi-Fi 获得 IP(否则首个 HTTP 在无网络时发起会永久阻塞——
@@ -191,10 +191,11 @@ void Poller::Loop() {
             last_weather = weather_ok ? now_min() : last_weather;
             vTaskDelay(pdMS_TO_TICKS(200));
         }
-        // 新股申购(主页常显,数据日级):随触发轮刷新
-        if (heap_guard()) {
+        // 新股申购(主页常显,数据日级):触发轮内限 60 分钟一次
+        if ((first_round || now - last_ipo >= 60) && heap_guard()) {
             Beat();
             IpoService::Get().Poll();
+            last_ipo = now_min();
             vTaskDelay(pdMS_TO_TICKS(200));
         }
         // OrangePi 状态:仅按需(APP 打开/OK 刷新),无后台周期

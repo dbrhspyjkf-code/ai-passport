@@ -254,7 +254,7 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         // 时的 Start() 会因任务已运行而跳过,合法 URL 永远进不去。
         static bool s_poller_configured = false;
         if (!s_poller_configured) {
-            PollerConfig(WEATHER_API_URL, 10,
+            PollerConfig(WEATHER_API_URL, 240,
                          HOME_AGENDA_BASE_URL, 5,
                          HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
             s_poller_configured = true;
@@ -321,7 +321,7 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
                                      static_cast<LvglTheme*>(current_theme_)->text_font()->font());
                 // 其余 6 个 APP 懒创建(首次进入时),减少常驻 LVGL 内存
                 // 主页就绪后启动统一轮询(天气/GLM 用量/行程提醒/金融三 tab)
-                PollerConfig(WEATHER_API_URL, 10, HOME_AGENDA_BASE_URL, 5,
+                PollerConfig(WEATHER_API_URL, 240, HOME_AGENDA_BASE_URL, 5,
                              HOME_OPI_BASE_URL, HOME_HEALTH_BASE_URL);
                 Poller::Get().Start();
                 SystemInfo::PrintMemoryMap("home created");

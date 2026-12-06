@@ -683,13 +683,16 @@ static void HermesNetTask(void* arg) {
 
     // 会话准入门槛:异常碎片化的堆上带病开会话,TTS 流一来就会 operator new
     // 抛 bad_alloc → abort 重启(2026-12-06"查询系统状态"实锤:free=13280/
-    // largest=2944 进场,环降档挤进去,tts start 即崩)。连不上也能活,分配
-    // 抛异常活不了——堆不达标就拒绝开会话,请用户重启恢复。
+    // largest=2944 进场,tts start 即崩)。连不上也能活,分配抛异常活不了。
+    // 门槛在环分配之后量:关键是最大连续块(会话内最大单笔 new=WS 收缓冲
+    // 4096),free 只做兜底。健康开机环后 free≈13K/largest≥8K → 放行;
+    // 碎堆 largest 2944 → 拒绝。首版 free<14000 误拒健康开机(环吃了 16K
+    // 后剩 13.4K,2026-12-06 用户实锤),已修。
     bool refused = false;
     {
         uint32_t fr = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
         uint32_t lg = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
-        if (fr < 14000 || lg < 4096) {
+        if (lg < 4096 || fr < 6000) {
             ESP_LOGE(TAG, "heap too fragmented for a session (free=%u largest=%u), refusing",
                      (unsigned)fr, (unsigned)lg);
             SetNote("内存不足 · 重启后恢复", 8);
