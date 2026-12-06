@@ -913,6 +913,20 @@ IdeaApp& IdeaApp::Get() {
 void IdeaApp::Create(lv_obj_t* parent) {
     if (root_ != nullptr) return;
 
+    // 拉取先行:fetch 任务的 8K 栈必须在 UI 对象把堆切碎之前从最大连续块里
+    // 拿到。进 APP 前堆 largest 常 ~10K,UI 的 ~6K 小对象一铺,largest 掉到
+    // ~3K,6-8K 栈/收包缓冲就再也拿不到 → "内存不足,没拉取"且 MQTT 重连的
+    // 证书校验跟着死(2026-12-06 开机直进想法实锤)。任务内部会等协议拆完
+    // 再动大块;Enter 的常规触发因 s_fetching 互斥不会重复建任务。
+    if (!s_fetching.load() && TokenReady()) {
+        s_fetching.store(true);
+        // 8192 档全功能(Pi 代理+ECS 回退);6144 档 Pi-only(arg=1)
+        if (xTaskCreate(IdeaFetchTask, "idea_fetch", 8192, nullptr, 1, nullptr) != pdPASS &&
+            xTaskCreate(IdeaFetchTask, "idea_fetch", 6144, (void*)1, 1, nullptr) != pdPASS) {
+            s_fetching.store(false);
+        }
+    }
+
     root_ = lv_obj_create(parent);
     if (root_ == nullptr) return;
     lv_obj_set_size(root_, LV_HOR_RES, LV_VER_RES);
