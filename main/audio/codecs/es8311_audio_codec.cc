@@ -202,6 +202,23 @@ void Es8311AudioCodec::EnableOutput(bool enable) {
     UpdateDeviceState();
 }
 
+// 完整重开:close+delete esp_codec_dev → UpdateDeviceState 按当前开关状态
+// 重新 open → I2S 数据接口重走 disable/enable → RX DMA 全新。修"设备开着
+// 但输入闲置后 RX DMA 僵死"(每次读 15s 超时无数据,2026-12-06 录音实锤;
+// 对话后/播放后的第一次录音必踩:播放把设备保活,输入闲置 15s+)。
+// 输出若在放音会有一声轻啪(通道重enable),录音启动前可接受。
+void Es8311AudioCodec::ReopenInput() {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (dev_ == nullptr) {
+        return;
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_close(dev_));
+    esp_codec_dev_delete(dev_);
+    dev_ = nullptr;
+    ESP_LOGW(TAG, "device reopened for fresh RX DMA");
+    UpdateDeviceState();
+}
+
 int Es8311AudioCodec::Read(int16_t* dest, int samples) {
     // 与 EnableInput/EnableOutput/UpdateDeviceState 共用锁，保证 dev_ 不会在
     // 一次 I2S 读取期间被 close/delete。

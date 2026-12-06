@@ -33,6 +33,12 @@ public:
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
     virtual void EnableOutput(bool enable);
+    // 麦克风唤醒前强制完整重开设备(默认空操作)。本板实测(2026-12-06):
+    // 对话/播放把设备保持 open,输入闲置期间 I2S RX DMA 僵死,之后每次
+    // esp_codec_dev_read 15s 超时才返回且无数据——重新 EnableInput(true)
+    // 只是翻标志位,救不回来;必须 close+reopen 整个 esp_codec_dev,
+    // 让 I2S 数据接口重新 disable/enable 通道,拿到全新 RX DMA。
+    virtual void ReopenInput() {}
 
     virtual void OutputData(std::vector<int16_t>& data);
     // 裸指针重载:内存受限场景(收音机等)用静态数组直写,零堆依赖

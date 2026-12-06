@@ -247,6 +247,9 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+        // 必须先完整重开再 EnableInput:仅翻标志位救不回僵死的 RX DMA
+        // (本板 2026-12-06 实锤,见 audio_codec.h ReopenInput 注释)
+        codec_->ReopenInput();
         codec_->EnableInput(true);
     }
 

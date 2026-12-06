@@ -79,6 +79,9 @@ static std::atomic<bool> s_play_alive{false};
 static std::atomic<bool> s_del_alive{false};
 static std::atomic<bool> s_play_stop{false};
 static std::atomic<bool> s_playing{false};
+static std::atomic<uint32_t> s_rec_gen{0};        // 录音代际:僵尸任务不得碰共享状态
+static std::atomic<uint32_t> s_upload_start{0};   // 进入"上传中"的时刻(卡死提示用)
+static std::atomic<bool> s_mic_dead{false};       // 看门狗判定麦克风无数据
 static std::atomic<uint32_t> s_play_bytes{0};   // 已喂 codec 的字节数(播放进度)
 static std::atomic<uint32_t> s_play_total{0};   // 总字节数(=条目 dur×32000,近似)
 
@@ -336,6 +339,7 @@ static bool EnsureRing() {
 // EnableOutput 永远拿不到锁 → "播放中按 OK 没反应"(2026-12-05 实锤:录满
 // 不手停时循环因字节发完先退出,没走到关采集)
 static void IdeaRecTask(void* arg) {
+    const uint32_t my_gen = s_rec_gen.load();
     // 大缓冲用堆、任务内生命周期:函数级 static 会常驻 .bss,合体固件
     // 开机激活低谷(最小 0.5K)经不起。zero 只需 512B(填零按块写);
     // stage 阶梯 6144/4096——碎片堆 largest 常 ~7.7K,两块 8000 拿不出
@@ -355,14 +359,20 @@ static void IdeaRecTask(void* arg) {
             std::lock_guard<std::mutex> lk(s_ui_mu);
             snprintf(s_status, sizeof(s_status), "内存不足");
         }   // 锁先释放再删任务(泄漏教训同 fetch)
-        Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
-        g_idea_recording.store(false);
-        Application::GetInstance().GetAudioService().ForceInputActive(false);
         s_state.store(0);
         s_rec_alive.store(false);
         vTaskDelete(nullptr);
         return;
     }
+    // 开麦前先让省电切换落定:启动瞬间"PS 切换+I2S 启动+I2C 增益"叠在
+    // 同一毫秒,曾把 WiFi 发送通路(SYN 全部 15s 无应答)和 RX DMA 一起
+    // 打死(2026-12-06 对话+播放后录音实锤)。开麦/增益挪进本任务,
+    // ForceInputActive 由这里发起——输入任务读麦才真正开始。
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    vTaskDelay(pdMS_TO_TICKS(300));
+    Application::GetInstance().GetAudioService().ForceInputActive(true);
+    Board::GetInstance().GetAudioCodec()->SetInputGain(42.0f);   // memo 电平
+    const uint32_t rec_start_ms = now_ms();
     char base_url[160];
     unsigned char rid[6];
     esp_fill_random(rid, sizeof(rid));   // id 须匹配服务端 ^[0-9a-f]{6,32}$
@@ -378,8 +388,7 @@ static void IdeaRecTask(void* arg) {
     s_tap_drop.store(0);
     // 录音期关 WiFi 省电:MAX_MODEM 下下行 TCP ACK 要等信标醒才收,而一次
     // 8000B 写 > 5760 发送窗,尾巴要等 ACK 才能发——写阻塞期间环一直在涨
-    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-
+    // (PS 切换已在任务开头完成并错峰 300ms)
     esp_http_client_handle_t client = nullptr;
     int part = 0;              // 当前段号
     size_t seg_sent = 0;       // 当前段已发(段 0 含静音占位)
@@ -463,13 +472,30 @@ static void IdeaRecTask(void* arg) {
         size_t slen = 0;
         int last_sec = -1;
         bool early = false;    // 采集结束(停录/到上限)
+        uint32_t last_tap_ms = now_ms();
+        size_t last_tap = 0;
         while (!s_stop.load()) {
             if (!early && (s_rec_stop.load() || captured >= kRecMaxBytes - kSilBytes)) {
                 early = true;
-                g_idea_recording.store(false);
-                Application::GetInstance().GetAudioService().ForceInputActive(false);
-                ESP_LOGI(TAG, "capture end (stop=%d) %us", (int)s_rec_stop.load(),
-                         (unsigned)(captured / ((size_t)kSampleRate * 2)));
+                if (s_rec_gen.load() == my_gen) {   // 僵尸任务不得关新录音的麦
+                    g_idea_recording.store(false);
+                    Application::GetInstance().GetAudioService().ForceInputActive(false);
+                }
+                ESP_LOGI(TAG, "capture end (stop=%d) %us tap=%u", (int)s_rec_stop.load(),
+                         (unsigned)(captured / ((size_t)kSampleRate * 2)),
+                         (unsigned)s_tap_bytes.load());
+            }
+            // 麦克风看门狗:tap 字节 5s 零增长=读麦通路死了(RX DMA 僵死/
+            // 输入任务卡死)。中止并提示,不吊着用户等"上传中"
+            size_t tb = s_tap_bytes.load();
+            if (tb != last_tap) {
+                last_tap = tb;
+                last_tap_ms = now_ms();
+            } else if (!early && now_ms() - last_tap_ms > 5000 &&
+                       now_ms() - rec_start_ms > 5000) {
+                s_mic_dead.store(true);
+                s_rec_stop.store(true);   // 走正常收尾:太短则 Pi 丢弃
+                ESP_LOGE(TAG, "mic dead: tap frozen 5s (captured=%u)", (unsigned)captured);
             }
             size_t got = RingPop(stage + slen, stage_cap - slen);
             if (got) {
@@ -492,6 +518,7 @@ static void IdeaRecTask(void* arg) {
         }
         if (!early) return 0;   // 只有 app 退出(s_stop)会走到:放弃,不入库
 
+        s_upload_start.store(now_ms());
         s_state.store(2);   // 上传中
         // 尾包 + 末段补零凑定长(保证每段都与承诺等长) → 太短则让 Pi 丢弃
         // (abort=1),否则空请求 final=1 让 Pi 裁掉补零后拼接入库
@@ -518,7 +545,14 @@ static void IdeaRecTask(void* arg) {
              status, (unsigned)(captured / ((size_t)kSampleRate * 2)), part,
              (unsigned)s_tap_bytes.load(), (unsigned)s_tap_drop.load(),
              (unsigned long)wmax, (unsigned)s_glitch_cnt.load());
-    if (too_short) {
+    bool stale = s_rec_gen.load() != my_gen;   // 被代际保护判为僵尸:不碰共享状态
+    if (stale) {
+        ESP_LOGW(TAG, "rec task stale (gen %u), exit quietly", my_gen);
+    } else if (s_mic_dead.load()) {
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        snprintf(s_status, sizeof(s_status), "麦克风无数据,请重试");
+        s_failed.store(false);
+    } else if (too_short) {
         std::lock_guard<std::mutex> lk(s_ui_mu);
         snprintf(s_status, sizeof(s_status), "太短,未保存");
         s_failed.store(false);
@@ -530,12 +564,14 @@ static void IdeaRecTask(void* arg) {
     } else {
         ESP_LOGE(TAG, "upload failed status=%d part=%d", status, part);
     }
-    Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
-    // 兜底:任何出口都不许让麦克风常开(见文件头 ⚠)
-    g_idea_recording.store(false);
-    Application::GetInstance().GetAudioService().ForceInputActive(false);
-    s_state.store(0);
-    s_rec_alive.store(false);
+    if (!stale) {
+        Board::GetInstance().GetAudioCodec()->SetInputGain(s_saved_in_gain);
+        // 兜底:任何出口都不许让麦克风常开(见文件头 ⚠)
+        g_idea_recording.store(false);
+        Application::GetInstance().GetAudioService().ForceInputActive(false);
+        s_state.store(0);
+        s_rec_alive.store(false);
+    }
     free(zero);
     free(stage);
     vTaskDelete(nullptr);
@@ -1113,7 +1149,12 @@ void IdeaApp::RefreshUi() {
             snprintf(status, sizeof(status), "录音中 %ds", sec);
         }
     } else if (st == 2) {
-        snprintf(status, sizeof(status), "上传中…");
+        uint32_t us = s_upload_start.load();
+        if (us != 0 && now_ms() - us > 90000) {
+            snprintf(status, sizeof(status), "上传卡住 · 长按退出");
+        } else {
+            snprintf(status, sizeof(status), "上传中…");
+        }
     } else if (extra[0] != '\0') {
         snprintf(status, sizeof(status), "%s", extra);
     } else if (s_failed.load()) {
@@ -1356,6 +1397,8 @@ void IdeaApp::StartRecording() {
     s_rec_stop.store(false);
     s_rec_sec.store(0);
     s_failed.store(false);
+    s_mic_dead.store(false);
+    s_upload_start.store(0);
     {
         std::lock_guard<std::mutex> lk(s_ui_mu);
         s_status[0] = '\0';   // 清掉"停止播放…"之类的过渡提示
@@ -1379,12 +1422,12 @@ void IdeaApp::StartRecording() {
     if (!s_rec_alive.load()) return;   // 任务开场就分配失败退出了,状态它已复位
     s_state.store(1);
     g_idea_recording.store(true);
-    Application::GetInstance().GetAudioService().ForceInputActive(true);
     {
         auto* codec = Board::GetInstance().GetAudioCodec();
         s_saved_in_gain = codec->input_gain();
-        codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
     }
+    // ForceInputActive(开麦)与增益 42 在录音任务里做:先落定省电切换再开麦
+    // (同毫秒叠加曾把 WiFi 发送与 RX DMA 一起打死,见 IdeaRecTask 注释)
 }
 
 void IdeaApp::StopSession() {
