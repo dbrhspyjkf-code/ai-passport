@@ -79,8 +79,10 @@ static uint8_t s_saved_bright = 0;
 static constexpr const char* kDefaultUrl = "ws://192.168.1.200:8765/gadget";
 static constexpr const char* kDeviceName = "AI Passport";
 static constexpr const char* kFirmware = "1.0.0";
-static constexpr int kMicRingCap = 8192;   // 2 的幂;256ms @16k mono
-static constexpr int kSpkRingCap = 8192;   // 256ms;服务端按实时节奏下发
+// 4096=128ms(2026-12-07 menu-home v5:主页换装后空闲堆 24K,8192×2 的
+// 老规格吃穿余量;合并线 e23c787 已实测 4096 同想法录音规格完全够用)
+static constexpr int kMicRingCap = 4096;   // 2 的幂;128ms @16k mono
+static constexpr int kSpkRingCap = 4096;   // 128ms;服务端按实时节奏下发
 static constexpr size_t kMicFrameBytes = 1280;  // 40ms @16kHz PCM16
 
 // ── 会话状态(文件级静态,单实例;生命周期见 hermes_app.h 注释) ──
@@ -369,6 +371,13 @@ static void HandleText(const char* data, size_t len) {
         }
         // hello 只声明 16k pcm16,服务端按此转码下发
         if (cJSON_IsNumber(rate) && rate->valueint == 16000 && cJSON_IsNumber(stream)) {
+            // 廉价防御(086ec2c 同款):块紧张时异步清字形缓存腾连续块
+            // ——必须在 main 上下文跑,rx 任务只投递
+            if (heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) < 6144) {
+                Application::GetInstance().Schedule([] {
+                    Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
+                });
+            }
             {
                 std::lock_guard<std::mutex> lk(s_spk_mu);
                 s_spk_head = s_spk_tail = 0;
@@ -615,25 +624,69 @@ static void HermesNetTask(void* arg) {
     // 大块(radio 同款错峰)。不能放 StartSession:它在 LVGL 锁内调用,
     // vTaskDelay 会冻屏。
     for (int w = 0; w < 6 && !s_stop.load(); ++w) vTaskDelay(pdMS_TO_TICKS(100));
-    if (s_mic_ring == nullptr) {
-        int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        s_mic_ring = (free_now - kMicRingCap >= 10240)
-                         ? (uint8_t*)malloc(kMicRingCap) : nullptr;
-    }
-    if (s_spk_ring == nullptr) {
-        int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-        s_spk_ring = (free_now - kSpkRingCap >= 10240)
-                         ? (uint8_t*)malloc(kSpkRingCap) : nullptr;
-    }
+    // 环分配可重入(d5c5158 同款):进入会话头几秒堆在谷底是常态,
+    // 一次失败不致命,连接循环里每轮重试补上
+    auto EnsureRings = []() {
+        if (s_mic_ring == nullptr) {
+            int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+            s_mic_ring = (free_now - kMicRingCap >= 6144)
+                             ? (uint8_t*)malloc(kMicRingCap) : nullptr;
+        }
+        if (s_spk_ring == nullptr) {
+            int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+            s_spk_ring = (free_now - kSpkRingCap >= 6144)
+                             ? (uint8_t*)malloc(kSpkRingCap) : nullptr;
+        }
+    };
+    EnsureRings();
     ESP_LOGI(TAG, "rings: mic=%d spk=%d (free=%u largest=%u)",
              s_mic_ring != nullptr, s_spk_ring != nullptr,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
-    if (s_mic_ring == nullptr || s_spk_ring == nullptr) {
-        SetNote("内存不足,语音不可用", 5);
+
+    // 会话准入门槛(ca3229f+b6deeda 同款,可重试):异常碎堆上带病开会话,
+    // 分配抛异常=abort 无法兜底。判据 largest 优先(会话内最大单笔 new
+    // ≈ws 收包路径 ≤3K),free 兜底。开机协议拆除窗口堆在谷底属正常,
+    // 重试 10×3s(实测 ~20s 自愈),期间补环+显示连接中
+    {
+        int gate_tries = 0;
+        while (true) {
+            uint32_t fr = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+            uint32_t lg = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
+            if (lg >= 3072 && fr >= 5000) break;
+            if (s_stop.load() || ++gate_tries > 10) {
+                ESP_LOGE(TAG, "heap too fragmented for a session (free=%u largest=%u), refusing",
+                         (unsigned)fr, (unsigned)lg);
+                if (!s_stop.load()) SetNote("内存不足 · 重启后恢复", 8);
+                AudioService::SetInputTap(nullptr);
+                Application::GetInstance().GetAudioService().ForceInputActive(false);
+                s_stop.store(true);
+                s_state.store(H_OFF);
+                break;
+            }
+            s_state.store(H_CONNECTING);
+            ESP_LOGI(TAG, "gate retry %d/10 (free=%u largest=%u)",
+                     gate_tries, (unsigned)fr, (unsigned)lg);
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            EnsureRings();
+        }
     }
 
+    uint32_t last_ring_try = 0;
     while (!s_stop.load()) {
+        // 每轮重试补环:协议拆除/接口任务退净都会还堆,回来就补上
+        if ((s_mic_ring == nullptr || s_spk_ring == nullptr) &&
+            now_ms() - last_ring_try > 1000) {
+            last_ring_try = now_ms();
+            bool had = s_mic_ring != nullptr && s_spk_ring != nullptr;
+            EnsureRings();
+            if (!had && s_mic_ring != nullptr && s_spk_ring != nullptr) {
+                SetNote("语音已可用", 2);
+                ESP_LOGI(TAG, "rings recovered (free=%u largest=%u)",
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+            }
+        }
         s_state.store(H_CONNECTING);
         std::unique_ptr<WebSocket> ws = Board::GetInstance().GetNetwork()->CreateWebSocket(2);
         if (ws == nullptr) {
@@ -973,11 +1026,12 @@ void HermesApp::StartSession() {
     s_state.store(H_OFF);
 
     // 分时共存:小智协议(MQTT/TLS 15-25K)与小机会话互斥——
-    // 进会话先拆协议(异步 Schedule,net 任务起播前 600ms 错峰),
-    // 顺手释放懒建解码器;退出路径在 restore 定时器里重建(9f22d6b 组合)
+    // 进会话先拆协议(异步 Schedule,net 任务起播前 600ms 错峰)。
+    // Opus 解码器改常驻(56ae3da 同款,menu-home v5):碎堆上释放后
+    // 18.4K 连续块永远建不回(实测 decoder precreated: FAILED),退出后
+    // 小智 TTS 会哑——代价是会话期少 ~18K,由环降档(8192→4096)补。
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     Application::GetInstance().ResetProtocol();
-    Application::GetInstance().GetAudioService().ReleaseRadioMemory();
     AudioService::SetInputTap(&HermesMicTap);
 
     MicFlush();
