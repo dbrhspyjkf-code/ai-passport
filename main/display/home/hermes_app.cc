@@ -136,43 +136,8 @@ static std::deque<std::string> s_tx;
 // UI 共享文本(rx 任务写,LVGL 300ms 定时读)
 static std::mutex s_ui_mu;
 static char s_user[224];      // "你: …"(不再上屏,仅清屏复位用)
-static char s_reply[448];     // "H: …"(reply.delta 追加)
-// 逐句字幕(用户定稿 2026-12-07):全文按标点切句缓存,播放时每条新 TTS
-// 流前进一句,屏幕只显示当前句(替换式,不滚动);播完滞留 5s 清
-static char s_sentences[8][96];   // 每句 ≤95B(UTF-8 对齐硬切)
-static int s_sentence_n = 0;      // 句数(s_ui_mu 保护;显示=末段)
+static char s_reply[448];     // 回复全文(reply.delta=累积草稿,替换)
 
-// 按 。!?;\n 切句:UTF-8 对齐,每句硬切 ≤90B,上限 8 句
-static void ResplitSentences() {
-    s_sentence_n = 0;
-    const char* p = s_reply;
-    while (*p != '\0' && s_sentence_n < 8) {
-        size_t len = 0;
-        const char* q = p;
-        while (*q != '\0' && len < 90) {
-            unsigned char c = (unsigned char)*q;
-            int step = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-            len += step;
-            q += step;
-            if (c == '\n' || *q == '\0' ||
-                memcmp(q - step, "。", 3) == 0 || *q == '!' || *q == '?' ||
-                *q == ';' || memcmp(q - step, "！", 3) == 0 ||
-                memcmp(q - step, "？", 3) == 0 || memcmp(q - step, "；", 3) == 0) {
-                break;   // 含句尾分隔符
-            }
-        }
-        if (len == 0) break;
-        size_t cp = len < 90 ? len : 90;
-        while (cp > 0 && ((unsigned char)p[cp] & 0xC0) == 0x80) cp--;  // 不截半个字
-        char* dst = s_sentences[s_sentence_n];
-        memcpy(dst, p, cp);
-        dst[cp] = '\0';
-        s_sentence_n++;
-        p += cp;
-        while (*p == ' ' || *p == '\n') p++;
-        if (q == p) break;   // 防原地打转
-    }
-}
 
 // 底部字幕=reply 全文流式显示(deltas 实时追加)+容器自动滚到底,
 // 播完滞留 5s 清(用户定稿"显示全文滚动"方案)
@@ -196,14 +161,12 @@ static void SetUserText(const char* text) {
     std::lock_guard<std::mutex> lk(s_ui_mu);
     snprintf(s_user, sizeof(s_user), "你: %.180s", text);
     s_reply[0] = '\0';
-    s_sentence_n = 0;
     s_last_text_us = now_us();
 }
 
 static void SetReplyText(const char* text) {
     std::lock_guard<std::mutex> lk(s_ui_mu);
     snprintf(s_reply, sizeof(s_reply), "%.380s", text);
-    ResplitSentences();
     s_last_text_us = now_us();
 }
 
@@ -212,7 +175,6 @@ static void AppendReplyText(const char* text) {
     size_t len = strlen(s_reply);
     snprintf(s_reply + len, sizeof(s_reply) - len, "%.80s", text);
     s_reply[sizeof(s_reply) - 1] = '\0';
-    ResplitSentences();
     s_last_text_us = now_us();
 }
 
@@ -375,8 +337,11 @@ static void HandleText(const char* data, size_t len) {
             ESP_LOGI(TAG, "stt: %s", text);
         }
     } else if (strcmp(type, "reply.delta") == 0) {
+        // reply.delta = 累积草稿(hub native-draft 每次发"到目前为止全文",
+        // finalize 的 reply 也是全文)——必须替换,不能追加!追加会把叠影
+        // 碎片堆满 s_reply,切句末段全是重复串(用户实测字幕显示乱串)
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
-        if (text != nullptr) AppendReplyText(text);
+        if (text != nullptr) SetReplyText(text);
     } else if (strcmp(type, "reply") == 0) {
         const char* text = cJSON_GetStringValue(cJSON_GetObjectItem(root, "text"));
         if (text != nullptr) {
@@ -966,16 +931,16 @@ void HermesApp::RefreshUi() {
             pair_text = s_pair_code;
             snprintf(chat, sizeof(chat), "%s", s_pair_cmd);
         } else {
-            // 逐句字幕(文字驱动 v3b):始终显示最新到达的一句(切句缓存
-            // 末段)。此前按"每条 TTS 流前进一句"实现,但流↔句只是近似
-            // (一段音频含多句/文字晚于音频),映射错=整轮无字幕(用户
-            // 实测"时有时无");文字驱动零映射,文本一到就显示。
+            // 字幕=全文显示(用户定稿 2026-12-07"全部显示,不用一句一句"):
+            // 文本流式追加,容器滚到底跟随最新;显示门=扬声器在响或播完 5s
+            // (hub 的 turn.end 早于音频结束,状态机会关掉字幕,不可用)
             int st = s_state.load();
-            bool linger = (st == H_READY && s_last_text_us != 0 &&
-                           now - s_last_text_us < 5 * 1000000LL);
-            if ((st == H_SPEAKING || linger) && s_sentence_n > 0) {
-                snprintf(chat, sizeof(chat), "%s",
-                         s_sentences[s_sentence_n - 1]);
+            bool show = s_reply[0] != '\0' &&
+                        (s_spk_active.load() ||
+                         (st == H_READY && s_last_text_us != 0 &&
+                          now - s_last_text_us < 5 * 1000000LL));
+            if (show) {
+                snprintf(chat, sizeof(chat), "%s", s_reply);
             } else {
                 chat[0] = '\0';
             }
@@ -990,7 +955,7 @@ void HermesApp::RefreshUi() {
         lv_label_set_text(chat_label_, chat);
         snprintf(s_last_chat, sizeof(s_last_chat), "%s", chat);
         if (chat_box_ != nullptr) {
-            lv_obj_scroll_to_y(chat_box_, 0, LV_ANIM_OFF);   // 单句≤3 行,固定在顶
+            lv_obj_scroll_to_y(chat_box_, LV_COORD_MAX, LV_ANIM_OFF);   // 跟最新
         }
     }
     if (show_pair != s_last_pair) {
@@ -1034,7 +999,6 @@ void HermesApp::StartSession() {
         std::lock_guard<std::mutex> lk(s_ui_mu);
         s_user[0] = s_reply[0] = s_note[0] = s_pair_code[0] = s_pair_cmd[0] = '\0';
         s_note_until_us = 0;
-        s_sentence_n = 0;
     }
     s_running.store(true);
     if (xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr) != pdPASS ||
