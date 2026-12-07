@@ -140,8 +140,7 @@ static char s_reply[448];     // "H: …"(reply.delta 追加)
 // 逐句字幕(用户定稿 2026-12-07):全文按标点切句缓存,播放时每条新 TTS
 // 流前进一句,屏幕只显示当前句(替换式,不滚动);播完滞留 5s 清
 static char s_sentences[8][96];   // 每句 ≤95B(UTF-8 对齐硬切)
-static int s_sentence_n = 0;      // 句数(s_ui_mu 保护)
-static int s_sentence_cur = -1;   // 当前播放句索引(-1=未开始)
+static int s_sentence_n = 0;      // 句数(s_ui_mu 保护;显示=末段)
 
 // 按 。!?;\n 切句:UTF-8 对齐,每句硬切 ≤90B,上限 8 句
 static void ResplitSentences() {
@@ -198,7 +197,6 @@ static void SetUserText(const char* text) {
     snprintf(s_user, sizeof(s_user), "你: %.180s", text);
     s_reply[0] = '\0';
     s_sentence_n = 0;
-    s_sentence_cur = -1;
     s_last_text_us = now_us();
 }
 
@@ -417,11 +415,6 @@ static void HandleText(const char* data, size_t len) {
             s_spk_stream.store((uint8_t)(stream->valueint & 0xFF));
             s_spk_eof.store(false);
             s_spk_active.store(true);
-            {
-                // 逐句字幕:每条新 TTS 流前进一句(流序≈句序)
-                std::lock_guard<std::mutex> lk(s_ui_mu);
-                if (s_sentence_cur < s_sentence_n - 1) s_sentence_cur++;
-            }
             int cur = s_state.load();
             if (cur == H_THINKING || cur == H_READY) s_state.store(H_SPEAKING);
             ESP_LOGI(TAG, "tts start stream=%d", stream->valueint);
@@ -973,17 +966,16 @@ void HermesApp::RefreshUi() {
             pair_text = s_pair_code;
             snprintf(chat, sizeof(chat), "%s", s_pair_cmd);
         } else {
-            // 逐句字幕(用户定稿):只显示当前播放句,替换式不滚动;
-            // 思考期不显示;播完滞留 5s 清
+            // 逐句字幕(文字驱动 v3b):始终显示最新到达的一句(切句缓存
+            // 末段)。此前按"每条 TTS 流前进一句"实现,但流↔句只是近似
+            // (一段音频含多句/文字晚于音频),映射错=整轮无字幕(用户
+            // 实测"时有时无");文字驱动零映射,文本一到就显示。
             int st = s_state.load();
             bool linger = (st == H_READY && s_last_text_us != 0 &&
                            now - s_last_text_us < 5 * 1000000LL);
-            if (st == H_SPEAKING && s_sentence_cur >= 0 &&
-                s_sentence_cur < s_sentence_n) {
-                snprintf(chat, sizeof(chat), "%s", s_sentences[s_sentence_cur]);
-            } else if (linger && s_sentence_cur >= 0 &&
-                       s_sentence_cur < s_sentence_n) {
-                snprintf(chat, sizeof(chat), "%s", s_sentences[s_sentence_cur]);
+            if ((st == H_SPEAKING || linger) && s_sentence_n > 0) {
+                snprintf(chat, sizeof(chat), "%s",
+                         s_sentences[s_sentence_n - 1]);
             } else {
                 chat[0] = '\0';
             }
@@ -1043,7 +1035,6 @@ void HermesApp::StartSession() {
         s_user[0] = s_reply[0] = s_note[0] = s_pair_code[0] = s_pair_cmd[0] = '\0';
         s_note_until_us = 0;
         s_sentence_n = 0;
-        s_sentence_cur = -1;
     }
     s_running.store(true);
     if (xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr) != pdPASS ||
