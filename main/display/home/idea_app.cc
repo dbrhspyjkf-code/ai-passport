@@ -821,7 +821,7 @@ void IdeaApp::Create(lv_obj_t* parent) {
         if (row == nullptr) { fail(); return; }
         lv_obj_set_size(row, 224, 28);   // 生来即终尺寸(C3 事后改尺寸不重绘)
         lv_obj_set_pos(row, 0, i * 36);
-        lv_obj_set_style_bg_color(row, lv_color_hex(0x081120), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(theme::card()), 0);
         lv_obj_set_style_border_color(row, lv_color_hex(C_DIM), 0);
         lv_obj_set_style_border_width(row, 1, 0);
         lv_obj_set_style_radius(row, 6, 0);
@@ -903,7 +903,7 @@ void IdeaApp::Create(lv_obj_t* parent) {
     lv_obj_set_pos(play_bar_, 14, 54);
     lv_bar_set_range(play_bar_, 0, 1000);
     lv_bar_set_value(play_bar_, 0, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(play_bar_, lv_color_hex(0x081120), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(play_bar_, lv_color_hex(theme::card()), LV_PART_MAIN);
     lv_obj_set_style_border_color(play_bar_, lv_color_hex(C_DIM), LV_PART_MAIN);
     lv_obj_set_style_border_width(play_bar_, 1, LV_PART_MAIN);
     lv_obj_set_style_pad_all(play_bar_, 1, LV_PART_MAIN);

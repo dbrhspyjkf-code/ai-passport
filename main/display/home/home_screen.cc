@@ -63,7 +63,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
         lv_obj_t* row = lv_obj_create(root_);
         if (row == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
         lv_obj_set_size(row, 208, 52);
-        lv_obj_set_style_bg_color(row, lv_color_hex(0x081120), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(theme::card()), 0);
         lv_obj_set_style_border_color(row, lv_color_hex(C_DIM), 0);
         lv_obj_set_style_border_width(row, 1, 0);
         lv_obj_set_style_radius(row, 6, 0);
