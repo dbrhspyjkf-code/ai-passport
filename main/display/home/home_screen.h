@@ -46,7 +46,7 @@ private:
     const lv_font_t* home_font_ = nullptr;
     HomeScreen() = default;
 
-    static const int kModeCount = 3;
+    static const int kModeCount = 4;   // Hermes/小智/想法/收音机
     lv_obj_t* root_ = nullptr;
     lv_obj_t* title_label_ = nullptr;
     lv_obj_t* wifi_icon_ = nullptr;   // WiFi 扇形图标(左)

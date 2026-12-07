@@ -12,8 +12,6 @@ LV_FONT_DECLARE(font_home_cn_16);
 #include "board.h"
 #include "display.h"
 #include "audio_codec.h"
-#include "poller.h"
-#include "cJSON.h"
 
 #include <cstdio>
 #include <cstring>
@@ -47,37 +45,31 @@ static const char* TAG = "radio";
 #define C_AMBER_SOFT 0xb98a5e // 主刻度
 #define C_RED 0xf56363
 
-// ── 动态电台表(2026-11-02,同 Tab5): 中继 /radio/stations 下发为准,
-// 增删台只改 relay 一处。固定结构数组(BSS ~800B)+计数;写入只发生在
-// LVGL 锁内(FetchStations 任务),所有读者都在 LVGL 线程 → 无需额外锁。
-// 内置 19 台作离线兜底(与 relay STATIONS 同步维护)。
-struct StationDyn {
-    char name[28];
-    char key[12];
+// ── 电台表:固件内置 const 表(放 flash,不占 RAM),增删台只改这里并刷机
+// (key 取自 Pi ~/hermes-mcp-xiaozhi/radio_stations.py)。2026-12-06 用户定稿
+// 9 台,英文台排最上。2026-11~12 曾从中继 /radio/stations 动态拉表,中继
+// 换成 205 台全量表(JSON ~26KB)后本机拉不动,那条链路已删除——它白占
+// 2KB 常驻缓冲,进 APP 瞬时再吃 ~6KB(任务栈+HTTP 客户端),实测把空闲堆
+// 压到 2.5KB。
+struct Station {
+    const char* name;
+    const char* key;
     int freq;   // 0.1MHz;0=无 FM 频点(网络台)
 };
-static StationDyn s_st[kRadioMaxStations] = {
-    {"深圳交通广播",    "szjt",  1062},
-    {"深圳新闻广播",    "szxw",  898},
-    {"深圳飞扬971",     "szfy",  971},
-    {"深圳生活广播",    "szsh",  942},
-    {"央广中国之声",    "zgzs",  0},
-    {"央广经济之声",    "jjzs",  0},
-    {"广东音乐之声",    "gdyy",  993},
-    {"羊城交通广播",    "gdyz",  1052},
-    {"广东新闻FM91.4",  "gdxw",  914},
-    {"珠江经济FM97.4",  "zjjs",  974},
+static const Station s_st[] = {
+    // 英文台在前
     {"BBC World Service", "bbcws", 0},
     {"NPR News",        "npr",   0},
     {"CNN 新闻",        "cnn",   0},
-    {"CNN 国际台",      "cnni",  0},
     {"MSNBC 新闻",      "msnbc", 0},
-    {"WNYC 纽约公共",   "wnyc",  0},
-    {"WBEZ 芝加哥公共", "wbez",  0},
-    {"KEXP 独立音乐",   "kexp",  0},
-    {"Radio Paradise",  "rp",    0},
+    {"CGTN 环球资讯", "n1fa8ca", 0},
+    {"深圳交通广播",    "szjt",  1062},
+    {"深圳飞扬971",     "szfy",  971},
+    {"深圳生活广播",    "szsh",  942},
+    {"羊城交通广播",    "gdyz",  1052},
 };
-static int s_st_n = kRadioBuiltInStations;
+static const int s_st_n = (int)(sizeof(s_st) / sizeof(s_st[0]));
+static_assert(s_st_n == kRadioStationCount, "radio station count mismatch");
 static const char* kRelayBase = "http://192.168.1.200:8769";
 
 RadioApp& RadioApp::Get() {
@@ -723,13 +715,10 @@ void RadioApp::Create(lv_obj_t* parent) {
     // 每台一个 label:"频点 · 台名"(网络台"网络 · 台名")。曾拆名称/频率
     // 两行×N 台,14 台时 28 个 label 把播放期堆压到 2.5K(largest 576B)
     // → WDT,合并后对齐内存预算。
-    // 动态表(2026-11-02): 前 14 台 label 失败仍 fail(原预算基线);
-    // 超出部分(内置 19/中继可到 22)失败只 break 降级——台名不显示
-    // 但选台/播放照常,不值得为它挡住整个 app。
-    for (int i = 0; i < s_st_n && i < kMaxStations; i++) {
+    for (int i = 0; i < s_st_n; i++) {
         name_labels_[i] = mk_label(root_, C_FG);
         if (name_labels_[i] == nullptr) {
-            if (i < kBuiltInStations) s_ui_oom = true;   // 基线内失败=真 OOM
+            s_ui_oom = true;   // 台名 label 是基线:建不出=真 OOM,不进 app
             break;
         }
         if (s_st[i].freq != 0) {
@@ -827,13 +816,13 @@ void RadioApp::Create(lv_obj_t* parent) {
             lv_obj_set_pos(out_row_label_, 18, kListTop);
         }
         // 单个多行 label 承载全部台名(行距补齐到 22px,指示条按行定位),
-        // 比 14 个行 label 省 ~1.7K;文本只在 Create/表更新时设置
+        // 比 14 个行 label 省 ~1.7K;文本只在 Create 时设置
         const int lh = lv_font_get_line_height(&font_home_cn_16);
         lv_obj_t* rows = mk_label(list_panel_, C_FG);
         if (rows != nullptr) {
             static char list_text[kMaxStations * 32 + 64];
             int off = 0;
-            for (int i = 0; i < s_st_n && i < kMaxStations; i++) {
+            for (int i = 0; i < s_st_n; i++) {
                 off += snprintf(list_text + off, sizeof(list_text) - off,
                                 "%d %s\n", i + 1, s_st[i].name);
             }
@@ -885,7 +874,7 @@ void RadioApp::StartPlay() {
     // 早上验证过的极简配置:字形缓存清 + poller 停。不碰 cork/
     // 不做预检重启(下午的连锁崩溃均来自这些"优化")。
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
-    Poller::Get().Stop();
+    // (menu-stable:无 poller,原拆协议让位轮询的 Stop 省去)
     MarkTaskRunning();
     stop_req_.store(false);
     RadioSession* s = new RadioSession();
@@ -961,109 +950,6 @@ void RadioApp::PlayStation(int idx) {
 void RadioApp::ChangeStation(int dir) {
     if (s_st_n <= 0) return;
     PlayStation((sel_ + dir + s_st_n) % s_st_n);
-}
-
-// ── 动态电台表(2026-11-02,同 Tab5): 中继 /radio/stations,内置兜底 ──
-void RadioApp::RefreshStationTexts() {
-    // LVGL 线程内调用: 表换入后刷新台名 label 与列表多行文本。
-    // set_text 有字形渲染成本(一次性瞬态,换表才发生;与播放期持续
-    // 改文本的 WDT 前科不同性质)。
-    if (root_ == nullptr) return;
-    for (int i = 0; i < s_st_n && i < kMaxStations; i++) {
-        if (name_labels_[i] == nullptr) continue;
-        if (s_st[i].freq != 0) {
-            lv_label_set_text_fmt(name_labels_[i], "%d.%d · %s",
-                                  s_st[i].freq / 10, s_st[i].freq % 10,
-                                  s_st[i].name);
-        } else {
-            lv_label_set_text_fmt(name_labels_[i], "网络 · %s", s_st[i].name);
-        }
-        lv_obj_add_flag(name_labels_[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    for (int i = s_st_n; i < kMaxStations; i++) {   // 表变短:多余的不显示
-        if (name_labels_[i] != nullptr)
-            lv_obj_add_flag(name_labels_[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    if (list_rows_ != nullptr) {
-        static char list_text[kMaxStations * 32 + 64];
-        int off = 0;
-        for (int i = 0; i < s_st_n && i < kMaxStations; i++) {
-            off += snprintf(list_text + off, sizeof(list_text) - off,
-                            "%d %s\n", i + 1, s_st[i].name);
-        }
-        if (off > 0 && list_text[off - 1] == '\n') list_text[off - 1] = '\0';
-        lv_label_set_text(list_rows_, list_text);
-    }
-    ApplyStation(sel_, false);
-}
-
-void RadioApp::FetchStations() {
-    // 一次性后台任务: GET /radio/stations → cJSON 解析 → LVGL 锁内换入
-    // (所有读者在 LVGL 线程)。失败静默(内置表兜底)。
-    static bool s_fetching = false;
-    if (s_fetching) return;
-    s_fetching = true;
-    xTaskCreate([](void* p) {
-        RadioApp* self = static_cast<RadioApp*>(p);
-        static char body[2048];   // 21 台 JSON ≈1.3KB
-        int len = 0;
-        esp_http_client_config_t cfg = {};
-        cfg.url = "http://192.168.1.200:8769/radio/stations";
-        cfg.timeout_ms = 6000;
-        cfg.buffer_size = 1024;
-        esp_http_client_handle_t h = esp_http_client_init(&cfg);
-        if (h) {
-            if (esp_http_client_open(h, 0) == ESP_OK) {
-                esp_http_client_fetch_headers(h);
-                if (esp_http_client_get_status_code(h) == 200) {
-                    len = esp_http_client_read(h, body, sizeof(body) - 1);
-                    if (len < 0) len = 0;
-                }
-            }
-            esp_http_client_close(h);
-            esp_http_client_cleanup(h);
-        }
-        StationDyn tmp[kMaxStations];
-        int n = 0;
-        cJSON* root = (len > 0) ? cJSON_Parse(body) : nullptr;
-        if (root) {
-            cJSON* arr = cJSON_GetObjectItem(root, "stations");
-            cJSON* e = nullptr;
-            cJSON_ArrayForEach(e, arr) {
-                if (n >= kMaxStations) break;
-                cJSON* k = cJSON_GetObjectItem(e, "key");
-                cJSON* nm = cJSON_GetObjectItem(e, "name");
-                cJSON* fq = cJSON_GetObjectItem(e, "freq");
-                if (!cJSON_IsString(k) || !cJSON_IsString(nm)) continue;
-                snprintf(tmp[n].key, sizeof(tmp[n].key), "%s", k->valuestring);
-                snprintf(tmp[n].name, sizeof(tmp[n].name), "%s", nm->valuestring);
-                tmp[n].freq = cJSON_IsNumber(fq) ? fq->valueint : 0;
-                n++;
-            }
-            cJSON_Delete(root);
-        }
-        bool same = (n > 0 && n == s_st_n);
-        for (int i = 0; same && i < n; i++)
-            if (strcmp(tmp[i].key, s_st[i].key) != 0) same = false;
-        if (!same && n > 0 && self->root_ != nullptr &&
-            lvgl_port_lock(pdMS_TO_TICKS(1000))) {
-            // 播放索引按 key 重映射(sel_ 是 LVGL 侧成员,锁内改安全)
-            char cur_key[12] = {0};
-            if (self->sel_ >= 0 && self->sel_ < s_st_n)
-                snprintf(cur_key, sizeof(cur_key), "%s", s_st[self->sel_].key);
-            int ns = 0;
-            for (int i = 0; i < n; i++)
-                if (strcmp(tmp[i].key, cur_key) == 0) { ns = i; break; }
-            memcpy(s_st, tmp, sizeof(StationDyn) * n);
-            s_st_n = n;
-            self->sel_ = ns;
-            self->RefreshStationTexts();
-            lvgl_port_unlock();
-            ESP_LOGI(TAG, "stations updated: %d", n);
-        }
-        s_fetching = false;
-        vTaskDelete(nullptr);
-    }, "radio_st", 4096, this, 1, nullptr);
 }
 
 void RadioApp::OpenStationList() {
@@ -1249,9 +1135,7 @@ void RadioApp::Enter() {
     // 进 APP 即停轮询(不等按播放):轮询器的 HTTPS 突发(GLM/
     // DeepSeek TLS 握手 2×4.7K)把堆撕到 largest 1.5K,HTTP
     // 客户端 2.5K 装不下→init NULL 瞬间失败(2026-10-24 实锤)
-    Poller::Get().Stop();
-    // 动态电台表: 后台拉一次(中继增删台对本机零改动;失败走内置兜底)
-    FetchStations();
+    // (menu-stable:无 poller,原拆协议让位轮询的 Stop 省去)
 }
 
 void RadioApp::Leave() {

@@ -3,6 +3,7 @@
 #include "home_screen.h"
 #include "hermes_app.h"
 #include "idea_app.h"
+#include "radio_app.h"
 #include "theme.h"
 #include "application.h"
 
@@ -57,7 +58,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
     lv_obj_align(battery_label_, LV_ALIGN_TOP_RIGHT, -10, 12);
 
     // 两行模式行(与全功能版工具夹同款样式:图标左+名称,52px 高)
-    static const char* kNames[kModeCount] = {"Hermes", "小智", "想法"};
+    static const char* kNames[kModeCount] = {"Hermes", "小智", "想法", "收音机"};
     for (int i = 0; i < kModeCount; i++) {
         lv_obj_t* row = lv_obj_create(root_);
         if (row == nullptr) { lv_obj_delete(root_); root_ = nullptr; return; }
@@ -69,7 +70,7 @@ void HomeScreen::Create(lv_obj_t* parent, const lv_font_t* content_font) {
         lv_obj_set_style_pad_all(row, 0, 0);
         lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 52 + i * 72);
+        lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 46 + i * 62);   // 4 行:46/108/170/232(底 284,不压提示)
         rows_[i] = row;
 
         lv_obj_t* name = lv_label_create(row);
@@ -127,9 +128,11 @@ bool HomeScreen::HandleLauncherKey(int key) {
             sel_ = (sel_ + 1) % kModeCount;
             LauncherHighlight();
             return true;
-        case 2:
-            SwitchApp(sel_ == 0 ? 15 : (sel_ == 1 ? 16 : 17));
+        case 2: {
+            static const int kSelApp[kModeCount] = {15, 16, 17, 8};
+            SwitchApp(kSelApp[sel_]);
             return true;
+        }
         default:
             return false;
     }
@@ -156,11 +159,25 @@ void HomeScreen::SwitchApp(int idx) {
         EnterXiaozhiChat();
         return;
     }
+    if (idx == 8) {
+        if (idx == current_app_ && RadioApp::Get().Active()) return;
+        if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+            if (current_app_ == 15) HermesApp::Get().Destroy();
+            if (current_app_ == 17) IdeaApp::Get().Destroy();
+            current_app_ = idx;
+            Hide();
+            RadioApp::Get().Create(lv_screen_active());
+            RadioApp::Get().Enter();
+            lvgl_port_unlock();
+        }
+        return;
+    }
     if (idx != 15) return;
     if (idx == current_app_ && HermesApp::Get().Active()) return;
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         if (current_app_ == 15) HermesApp::Get().Destroy();
         if (current_app_ == 17) IdeaApp::Get().Destroy();
+        if (current_app_ == 8) RadioApp::Get().Destroy();
         // 同上:销毁老 APP → 建立新 APP 全程同锁
         current_app_ = idx;
         Hide();   // 主页让位(Show() 有 current_app_ 守卫,双保险)
@@ -189,6 +206,7 @@ bool HomeScreen::ExitCurrentApp() {
     if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
         if (idx == 15) HermesApp::Get().Destroy();
         if (idx == 17) IdeaApp::Get().Destroy();
+        if (idx == 8) RadioApp::Get().Destroy();
         // 同锁内恢复主页:销毁与 Show 之间不能让 LVGL 渲染,否则露出一帧
         // 底下的小智空闲页(用户看到的"闪一下小智")
         current_app_ = -1;
