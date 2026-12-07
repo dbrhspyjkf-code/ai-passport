@@ -775,9 +775,9 @@ void HermesApp::Create(lv_obj_t* parent) {
     lv_obj_clear_flag(avatar_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(avatar_, LV_OBJ_FLAG_CLICKABLE);
 
-    chat_label_ = lv_label_create(root_);
-    if (chat_label_ == nullptr) { fail(); return; }
     // 底部字幕:滚动容器 + 自动高度标签(全文流式,滚到最新)
+    // (修"左上角 text 残留":此前这里多余建了一个没设文本的 label——
+    //  LVGL 默认文本 "Text" 漏在左上角;真正用的 label 在 chat_box_ 里)
     chat_box_ = lv_obj_create(root_);
     if (chat_box_ == nullptr) { fail(); return; }
     // 字幕区放大(用户定稿 2026-12-07"显示更多行,第一行从 LOGO 下面开始"):
