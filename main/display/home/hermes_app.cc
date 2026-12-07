@@ -780,8 +780,10 @@ void HermesApp::Create(lv_obj_t* parent) {
     // 底部字幕:滚动容器 + 自动高度标签(全文流式,滚到最新)
     chat_box_ = lv_obj_create(root_);
     if (chat_box_ == nullptr) { fail(); return; }
-    lv_obj_set_size(chat_box_, 216, 64);
-    lv_obj_set_pos(chat_box_, 12, 224);
+    // 字幕区放大(用户定稿 2026-12-07"显示更多行,第一行从 LOGO 下面开始"):
+    // 216x184 @y112 = 头像(85x87@22,底 109)下方直到提示行上方,约 9 行
+    lv_obj_set_size(chat_box_, 216, 184);
+    lv_obj_set_pos(chat_box_, 12, 112);
     lv_obj_set_style_bg_opa(chat_box_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(chat_box_, 0, 0);
     lv_obj_set_style_pad_all(chat_box_, 0, 0);
