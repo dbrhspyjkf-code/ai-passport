@@ -504,7 +504,9 @@ static void IdeaPlayTask(void* arg) {
     s_play_bytes.store(0);
     s_play_total.store(pa->dur_s > 0 ? (uint32_t)pa->dur_s * kSampleRate * 2 : 0);
 
-    s_failed.store(true);
+    // 播放开始即清失败标志(e51c9b9 同款):状态行无"播放中"分支,入口置
+    // true 会立即显示"上次操作失败"(v2 遗留;真失败由 PlayFinish 按结果置位)
+    s_failed.store(false);
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.buffer_size = 2048;
@@ -598,31 +600,39 @@ static void PlayFinish(esp_http_client_handle_t client, PlayArgs* pa, bool faile
 // ── 删除任务 ──
 static void IdeaDelTask(void* arg) {
     char* id = (char*)arg;
-    char url[128];
-    snprintf(url, sizeof(url), "%s/v1/notes/%s", kIdeaBase, id);
-    esp_http_client_config_t cfg = {};
-    cfg.url = url;
-    cfg.method = HTTP_METHOD_DELETE;
-    cfg.timeout_ms = 8000;
-    cfg.buffer_size = 1024;
-    cfg.cert_pem = kIdeaCACert;
-    esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (h) {
-        ApplyAuth(h);
-        if (esp_http_client_open(h, 0) == ESP_OK) {
-            esp_http_client_fetch_headers(h);
-            int st = esp_http_client_get_status_code(h);
-            ESP_LOGI(TAG, "delete %s -> %d", id, st);
-            {
-                std::lock_guard<std::mutex> lk(s_ui_mu);
-                snprintf(s_status, sizeof(s_status), st == 200 || st == 404
-                             ? "已删除" : "删除失败(%d)", st);
-            }
-            if (st == 200 || st == 404) s_need_fetch.store(true);
+    int st = 0;
+    // Pi 明文代理优先,失败回退直连 ECS(同列表拉取)
+    for (int attempt = 0; attempt < 2 && st != 200 && st != 404; ++attempt) {
+        char url[128];
+        if (attempt == 0) {
+            snprintf(url, sizeof(url), "http://192.168.1.200:8766/api/idea/note/%s", id);
+        } else {
+            snprintf(url, sizeof(url), "%s/v1/notes/%s", kIdeaBase, id);
         }
-        esp_http_client_close(h);
-        esp_http_client_cleanup(h);
+        esp_http_client_config_t cfg = {};
+        cfg.url = url;
+        cfg.method = HTTP_METHOD_DELETE;
+        cfg.timeout_ms = 8000;
+        cfg.buffer_size = 1024;
+        cfg.cert_pem = attempt == 0 ? nullptr : kIdeaCACert;
+        esp_http_client_handle_t h = esp_http_client_init(&cfg);
+        if (h) {
+            ApplyAuth(h);
+            if (esp_http_client_open(h, 0) == ESP_OK) {
+                esp_http_client_fetch_headers(h);
+                st = esp_http_client_get_status_code(h);
+            }
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+        }
     }
+    ESP_LOGI(TAG, "delete %s -> %d", id, st);
+    {
+        std::lock_guard<std::mutex> lk(s_ui_mu);
+        snprintf(s_status, sizeof(s_status), st == 200 || st == 404
+                     ? "已删除" : "删除失败(%d)", st);
+    }
+    if (st == 200 || st == 404) s_need_fetch.store(true);
     free(id);
     s_del_alive.store(false);
     vTaskDelete(nullptr);
@@ -654,25 +664,29 @@ static void IdeaFetchTask(void* arg) {
         tzset();
         tz_done = true;
     }
-    int len = 0;
-    esp_http_client_config_t cfg = {};
-    std::string url = std::string(kIdeaBase) + "/v1/notes?limit=20";
-    cfg.url = url.c_str();
-    cfg.timeout_ms = 8000;
-    cfg.buffer_size = 1024;
-    cfg.cert_pem = kIdeaCACert;
-    esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (h == nullptr) {
-        ESP_LOGE(TAG, "fetch: http init failed");
-    } else {
-        ApplyAuth(h);
+    // 优先 Pi 明文代理(menu-home v3 同款移植):设备 mbedtls 接收缓冲需
+    // 一次拿 8K 连续内存,直连 ECS 的 TLS 受 SNI 干扰时好时坏;Pi 不可达
+    // 再回退直连 ECS(HTTPS+内嵌证书)
+    auto http_get = [&](const char* url, const char* cert) -> int {
+        int status = 0, rd = 0;
+        esp_http_client_config_t cfg = {};
+        cfg.url = url;
+        cfg.timeout_ms = 8000;
+        cfg.buffer_size = 1024;
+        cfg.cert_pem = cert;
+        esp_http_client_handle_t h = esp_http_client_init(&cfg);
+        if (h == nullptr) {
+            ESP_LOGE(TAG, "fetch: http init failed");
+            return 0;
+        }
+        ApplyAuth(h);   // Pi 代理忽略此头,无害
         esp_err_t oerr = esp_http_client_open(h, 0);
         if (oerr == ESP_OK) {
             esp_http_client_fetch_headers(h);
-            int status = esp_http_client_get_status_code(h);
+            status = esp_http_client_get_status_code(h);
             if (status == 200) {
-                len = esp_http_client_read(h, body, (int)(body_cap - 1));
-                if (len < 0) len = 0;
+                rd = esp_http_client_read(h, body, (int)(body_cap - 1));
+                if (rd < 0) rd = 0;
             } else {
                 int code = -1, flags = 0;
                 esp_http_client_get_and_clear_last_tls_error(h, &code, &flags);
@@ -685,8 +699,15 @@ static void IdeaFetchTask(void* arg) {
         }
         esp_http_client_close(h);
         esp_http_client_cleanup(h);
+        body[rd > 0 ? rd : 0] = '\0';
+        return status;
+    };
+    int status = http_get("http://192.168.1.200:8766/api/idea/notes?limit=20", nullptr);
+    if (status != 200) {
+        std::string ecs = std::string(kIdeaBase) + "/v1/notes?limit=20";
+        status = http_get(ecs.c_str(), kIdeaCACert);
     }
-    body[len > 0 ? len : 0] = '\0';
+    int len = status == 200 ? (int)strlen(body) : 0;
 
     int total = 0;
     int n = 0;
