@@ -181,9 +181,17 @@ private:
                 }
             });
         });
-        // UP 长按: APP=退出;主页=切主题
+        // UP 长按: Hermes=字幕上滚;收音机=上一台;APP=退出;主页=切主题
         up->OnLongPress([this]() {
             Application::GetInstance().Schedule([this]() {
+                auto& hermesUL = HermesApp::Get();
+                if (hermesUL.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        hermesUL.ScrollSubtitle(-60);   // 字幕上滚(看前面)
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 auto& radioUL = RadioApp::Get();
                 if (radioUL.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -239,9 +247,17 @@ private:
                 }
             });
         });
-        // DOWN 长按: Hermes=取消当前对话;主页=静音
+        // DOWN 长按: Hermes=字幕下滚;收音机=下一台;想法=停止录音;主页=静音
         down->OnLongPress([this]() {
             Application::GetInstance().Schedule([this]() {
+                auto& hermesDL = HermesApp::Get();
+                if (hermesDL.Active()) {
+                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+                        hermesDL.ScrollSubtitle(60);   // 字幕下滚(看后面)
+                        lvgl_port_unlock();
+                    }
+                    return;
+                }
                 auto& radioDL = RadioApp::Get();
                 if (radioDL.Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
@@ -253,14 +269,6 @@ private:
                 if (IdeaApp::Get().Active()) {
                     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
                         IdeaApp::Get().HandleKey(5);   // 想法:停止录音
-                        lvgl_port_unlock();
-                    }
-                    return;
-                }
-                auto& hermes = HermesApp::Get();
-                if (hermes.Active()) {
-                    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-                        hermes.HandleKey(5);   // 取消当前对话/录音
                         lvgl_port_unlock();
                     }
                     return;

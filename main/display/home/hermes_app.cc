@@ -957,7 +957,12 @@ void HermesApp::RefreshUi() {
         lv_label_set_text(chat_label_, chat);
         snprintf(s_last_chat, sizeof(s_last_chat), "%s", chat);
         if (chat_box_ != nullptr) {
-            lv_obj_scroll_to_y(chat_box_, LV_COORD_MAX, LV_ANIM_OFF);   // 跟最新
+            lv_obj_update_layout(chat_box_);
+            if (lv_obj_get_scroll_bottom(chat_box_) <= 0) {
+                lv_obj_scroll_to_y(chat_box_, 0, LV_ANIM_OFF);   // 装得下:首行完整从顶显示
+            } else {
+                lv_obj_scroll_to_y(chat_box_, LV_COORD_MAX, LV_ANIM_OFF);   // 装不下:跟最新
+            }
         }
     }
     if (show_pair != s_last_pair) {
@@ -970,6 +975,16 @@ void HermesApp::RefreshUi() {
         s_last_pair = show_pair;
     } else if (show_pair && strcmp(pair_text, lv_label_get_text(pair_label_)) != 0) {
         lv_label_set_text(pair_label_, pair_text);
+    }
+}
+
+// 字幕滚动(长按上下查看全文):dy>0 看后面,dy<0 看前面
+void HermesApp::ScrollSubtitle(int dy) {
+    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+        if (chat_box_ != nullptr) {
+            lv_obj_scroll_by(chat_box_, 0, dy, LV_ANIM_OFF);
+        }
+        lvgl_port_unlock();
     }
 }
 
@@ -1001,6 +1016,7 @@ void HermesApp::StartSession() {
         std::lock_guard<std::mutex> lk(s_ui_mu);
         s_user[0] = s_reply[0] = s_note[0] = s_pair_code[0] = s_pair_cmd[0] = '\0';
         s_note_until_us = 0;
+        if (chat_box_ != nullptr) lv_obj_scroll_to_y(chat_box_, 0, LV_ANIM_OFF);
     }
     s_running.store(true);
     if (xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr) != pdPASS ||
