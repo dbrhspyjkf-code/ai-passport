@@ -30,6 +30,8 @@ inline const Palette kThemes[] = {
     {"暖橙", 0x1c1006, 0xf5cf9e, 0x8a6b42, 0x5c4526},   // 深棕暖橙
     {"海蓝", 0x081522, 0x9ecbe8, 0x4a6d8a, 0x2e4a5e},   // 深海蓝
     {"岩紫", 0x140d1e, 0xc4a8e8, 0x6b5488, 0x453663},   // 深紫
+    {"全黑", 0x000000, 0xe8e8e8, 0x8a8a8a, 0x505050},   // 纯黑底浅灰字
+    {"白色", 0xf2f2f2, 0x111111, 0x666666, 0xbbbbbb},   // 白底黑字
 };
 inline const int kCount = (int)(sizeof(kThemes) / sizeof(kThemes[0]));
 
