@@ -326,6 +326,18 @@ static void IdeaRecTask(void* arg) {
     // 录音期关 WiFi 省电:MAX_MODEM 下下行 TCP ACK 要等信标醒才收,而一次
     // 8000B 写 > 5760 发送窗,尾巴要等 ACK 才能发——写阻塞期间环一直在涨
     Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    // 开麦错峰 300ms(53f96a4 同款,menu-home v9):PS 落定后才开麦,与本任务
+    // 首个 HTTP 的重开风暴错开;期间已被停止则不再开麦(出口会收)
+    vTaskDelay(pdMS_TO_TICKS(300));
+    if (!g_idea_recording.load() || s_rec_stop.load()) {
+        s_tap_bytes.store(1);   // 让循环走"无数据"快速退出
+        ESP_LOGW(TAG, "rec aborted within arm window");
+    } else {
+        Application::GetInstance().GetAudioService().ForceInputActive(true);
+        auto* codec = Board::GetInstance().GetAudioCodec();
+        s_saved_in_gain = codec->input_gain();
+        codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
+    }
 
     esp_http_client_handle_t client = nullptr;
     int part = 0;              // 当前段号
@@ -1260,12 +1272,9 @@ void IdeaApp::StartRecording() {
     s_rec_alive.store(true);
     s_state.store(1);
     g_idea_recording.store(true);
-    Application::GetInstance().GetAudioService().ForceInputActive(true);
-    {
-        auto* codec = Board::GetInstance().GetAudioCodec();
-        s_saved_in_gain = codec->input_gain();
-        codec->SetInputGain(42.0f);   // 30→42: 语音 memo 电平
-    }
+    // 开麦(ForceInputActive+增益)已挪进录音任务错峰 300ms(53f96a4 同款,
+    // menu-home v9):当场开麦的重开风暴与 rec 任务首个 HTTP 同刻互踩,
+    // 打死 WiFi TX→SYN 无应答→任务卡在 open 重试=计时冻结
 }
 
 void IdeaApp::StopSession() {
