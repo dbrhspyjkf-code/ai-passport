@@ -211,8 +211,16 @@ void AudioService::PrecreateDecoder() {
     if (opus_decoder_ != nullptr) return;
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     SetDecodeSampleRate(24000, 60);
-    ESP_LOGI(TAG, "decoder precreated: %s",
-             opus_decoder_ != nullptr ? "ok" : "FAILED");
+    if (opus_decoder_ != nullptr) {
+        ESP_LOGI(TAG, "decoder precreated: ok");
+        return;
+    }
+    // 失败现场:Opus 解码器要 ~18.4K 连续块,建不回=小智 TTS 哑(只剩文字)。
+    // 只在失败时打全部空闲块(约 25 行),用来定位是谁把大块切走了。
+    ESP_LOGE(TAG, "decoder precreated: FAILED (free=%u largest=%u)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+    heap_caps_dump(MALLOC_CAP_DEFAULT);
 }
 
 void AudioService::Stop() {

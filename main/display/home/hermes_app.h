@@ -5,8 +5,8 @@
 //   - 语音对讲:OK 说话/再按发送,服务端 STT→LLM→TTS,TTS 16k PCM 直写 codec
 //   - 麦克风上行 = AudioService::SetInputTap 观察钩子(唤醒词照常运行)
 //   - 配对码屏 + 通知/错误文本;无文字输入(无键盘)
-//   - 会话期"单住户模式":ResetProtocol 拆 MQTT/TLS + ReleaseRadioMemory
-//     + poller Stop(参考收音机 MP3 时代),退出后延时恢复
+//   - 会话期"单住户模式":ResetProtocol 拆 MQTT/TLS + poller Stop(参考收音机
+//     MP3 时代),退出后延时恢复;opus 解码器常驻不释放(释放后碎堆建不回=小智哑)
 // 复用 ml307 WebSocket(与 xiaozhi 协议同栈,connect_id=2 多实例共存)。
 
 #include "lvgl.h"
