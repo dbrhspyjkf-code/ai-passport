@@ -6,11 +6,13 @@
 //
 // C3 资源纪律(全部为实测教训):
 //   - 会话期单住户:ResetProtocol 拆 MQTT/TLS(15-25K)+Poller Stop;退出后延时
-//     恢复(等任务退净,见 restore_timer_)。opus 解码器**常驻不释放**:它是
-//     18.4K 连续块,会话期一旦放出就被环/任务栈/WS 切碎,退出时碎堆上建不回
-//     → 小智 TTS 无解码器只剩文字(2026-12-13 实锤;合并线 56ae3da 同款结论)
+//     恢复(等任务退净,见 restore_timer_)
+//   - 进会话释放 Opus 解码器让出 ~18.4K 给会话用,但**立刻整块占位**(arena,
+//     双环在其内部切):洞不被会话期零散分配切碎,退出 free 后解码器必建得回。
+//     v12 试过"解码器常驻不释放"——会话少了这块洞,WiFi 发送缓冲(堆上动态
+//     分配)分不到,上行卡死;v11 试过"释放后不管"——退出建不回,小智 TTS 哑
 //   - LVGL 对象 5 个,文本只 set_text(渲染大坑:出生后改宽度不渲染)
-//   - 任务栈 net=4096/spk=3072(radio_stream 同级);环 8K×2 阶梯降到 4K,再不足不分配
+//   - 任务栈 net=4096/spk=3072(radio_stream 同级);环 8K×2(arena 不足时 4K 阶梯)
 //   - Destroy 不等任务(持 LVGL 锁等待会饿死 taskLVGL);任务自退后 free 环
 
 #include "hermes_app.h"
@@ -120,6 +122,17 @@ static std::atomic<bool> s_spk_eof{false};
 static std::atomic<uint8_t> s_spk_stream{0};
 
 static WebSocket* s_ws = nullptr;   // 仅网络任务创建/销毁;rx 回调经此发送
+
+// 解码器洞占位体(arena):StartSession 调 ReleaseRadioMemory 放出 Opus 解码器
+// (~18.4K 连续块)后**紧接着**把它整块 malloc 回来,双环从 arena 内部切。
+// 于是整个会话期没有任何别的分配(TCP pcb/任务栈/字符串…)能落进这块洞把
+// 它切成几段(具体是哪几种切的无需取证,方案不依赖是谁);退出时 net 任务
+// free(arena) → 洞原样回来,restore 的 PrecreateDecoder 必建得回。
+// 2026-12-13 设备读数实锤:v11 一轮 Hermes 对话后解码器建不回 → 小智 TTS 哑。
+static uint8_t* s_arena = nullptr;          // 非空=洞已占位,环在其内部
+static size_t s_arena_size = 0;             // 实际占用的字节数
+static constexpr size_t kArenaMin = (size_t)kMicRingCap + kSpkRingCap + 64;   // 双 8K 环的最小占位
+static constexpr size_t kArenaMax = 24576;  // 洞若与邻近空闲块合并得过大,最多占这么多
 
 // 麦克风环:audio_input 任务(tap)写 → 网络任务读
 static std::mutex s_mic_mu;
@@ -614,11 +627,20 @@ static void HermesSpkTask(void* arg) {
     vTaskDelete(nullptr);
 }
 
-// 双环阶梯分配(可重入):先 8192(256ms),余量不足降 4096(128ms,合并线
-// 长期验证够用)。解码器常驻后会话里没有 18K 大洞可切,两块 8K 连续堆
-// 不保证凑得出——降档保语音可用,胜过 nullptr"内存不足"。各档留 10240
-// 给 WS 收包缓冲+杂项。容量先于指针写入(tap/读侧只认非空指针)。
+// 双环分配(可重入):arena 已占位 → 环从 arena 内部切(常态);否则(进会话
+// 时解码器本就缺失、无洞可占)走独立阶梯:先 8192(256ms),余量不足降 4096
+// (128ms,合并线长期验证够用),各档留 10240 给 WS 收包缓冲+杂项。容量先于
+// 指针写入(tap/读侧只认非空指针)。
 static void EnsureRings() {
+    if (s_arena != nullptr) {
+        // 环在 arena 内部切(容量由 arena 大小定);重复调用幂等
+        int cap = s_arena_size >= kArenaMin ? kMicRingCap : 4096;
+        s_mic_ring_cap = cap;
+        s_mic_ring = s_arena;
+        s_spk_ring_cap = cap;
+        s_spk_ring = s_arena + cap;
+        return;
+    }
     for (int cap : {kMicRingCap, 4096}) {
         if (s_mic_ring != nullptr) break;
         int free_now = (int)heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
@@ -748,8 +770,16 @@ static void HermesNetTask(void* arg) {
     for (int i = 0; i < 100 && !s_spk_exited.load(); ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    free(s_mic_ring); s_mic_ring = nullptr;
-    free(s_spk_ring); s_spk_ring = nullptr;
+    if (s_arena != nullptr) {
+        free(s_arena);   // 洞整块放回:restore 的 PrecreateDecoder 在这里建回解码器
+        s_arena = nullptr;
+        s_arena_size = 0;
+    } else {
+        free(s_mic_ring);
+        free(s_spk_ring);
+    }
+    s_mic_ring = nullptr;
+    s_spk_ring = nullptr;
     s_running.store(false);
     ESP_LOGI(TAG, "net task exited");
     vTaskDelete(nullptr);
@@ -1020,15 +1050,26 @@ void HermesApp::StartSession() {
     s_state.store(H_OFF);
 
     // 分时共存:小智协议(MQTT/TLS 15-25K)与小机会话互斥——
-    // 进会话先拆协议(异步 Schedule,net 任务起播前 600ms 错峰)。
-    // opus 解码器常驻不释放(合并线 56ae3da 同款):18.4K 连续块一旦放出
-    // 就被会话期的环/任务栈/WS 切碎,退出时 PrecreateDecoder 在碎堆上建不回
-    // → 小智 TTS 无解码器只剩文字(2026-12-13 实锤)。会话内存靠双环阶梯兜。
+    // 进会话先拆协议(异步 Schedule,net 任务起播前 600ms 错峰),并释放
+    // Opus 解码器把 18.4K 连续块让给会话(环/任务栈/WS 都要用)。
     Board::GetInstance().GetDisplay()->ReleaseCachesForMemory();
     Application::GetInstance().ResetProtocol();
-    ESP_LOGI(TAG, "session start (decoder resident): free=%u largest=%u",
+    Application::GetInstance().GetAudioService().ReleaseRadioMemory();
+    // 紧接着把刚放出的洞整块占位(中间不能有别的分配,所以不放函数里再绕)。
+    // 退出时 net 任务 free(s_arena),restore 的 PrecreateDecoder 在原址建回
+    // 解码器——v11 就是没这一步:环/栈/TCP pcb 把洞切碎,建不回 → 小智 TTS 哑。
+    if (s_arena == nullptr) {
+        size_t hole = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
+        if (hole >= kArenaMin) {
+            size_t take = hole < kArenaMax ? hole : kArenaMax;
+            s_arena = (uint8_t*)malloc(take);
+            s_arena_size = s_arena != nullptr ? take : 0;
+        }
+    }
+    ESP_LOGI(TAG, "session start: free=%u largest=%u arena=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT),
+             (unsigned)s_arena_size);
     AudioService::SetInputTap(&HermesMicTap);
 
     MicFlush();
@@ -1047,13 +1088,24 @@ void HermesApp::StartSession() {
         if (chat_box_ != nullptr) lv_obj_scroll_to_y(chat_box_, 0, LV_ANIM_OFF);
     }
     s_running.store(true);
-    if (xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr) != pdPASS ||
-        xTaskCreate(HermesSpkTask, "hermes_spk", 3072, nullptr, 1, nullptr) != pdPASS) {
+    bool net_ok = xTaskCreate(HermesNetTask, "hermes_net", 4096, nullptr, 2, nullptr) == pdPASS;
+    bool spk_ok = net_ok &&
+                  xTaskCreate(HermesSpkTask, "hermes_spk", 3072, nullptr, 1, nullptr) == pdPASS;
+    if (!net_ok || !spk_ok) {
         ESP_LOGE(TAG, "task create failed");
         AudioService::SetInputTap(nullptr);
         s_stop.store(true);
-        s_running.store(false);
+        // 洞放回并走退出收尾:restore 会重建解码器+协议(否则小智一直没解码器)。
+        // net 任务若已建出,由它自己收尾(退净前 s_running 保持真,restore 等它)
+        if (s_arena != nullptr) {
+            free(s_arena);
+            s_arena = nullptr;
+            s_arena_size = 0;
+        }
+        s_mic_ring = s_spk_ring = nullptr;
+        if (!net_ok) s_running.store(false);
         SetNote("任务创建失败", 5);
+        StopSession();
     }
 }
 
@@ -1065,9 +1117,9 @@ void HermesApp::StopSession() {
     s_spk_active.store(false);
     s_state.store(H_OFF);
 
-    // 退出收尾:等任务退净(环释放后堆才干净)→ 预热解码器(解码器常驻,
-    // 这里只兜底:仅当它意外缺失时才重建)+ 重建小智协议(趁堆干净,
-    // MQTT/TLS 抢占前;radio 时代验证过的顺序)。
+    // 退出收尾:等任务退净(net 任务最后 free(arena),解码器的洞整块回到
+    // 空闲)→ PrecreateDecoder 在原址建回解码器 + 重建小智协议(顺序不能反:
+    // MQTT/TLS 先占就进洞里了;radio 时代验证过的顺序)。
     // Destroy 不等待(LVGL 锁内等待会饿死 taskLVGL),用定时器轮询。
     if (restore_timer_ != nullptr) return;
     restore_timer_ = lv_timer_create([](lv_timer_t* t) {
